@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Camera, MessageCircle, BookOpen, Lightbulb, Send, Image as ImageIcon, CheckCircle2, Loader2, Sparkles, BookMarked, User, Bot, Settings, Key, Share2, Award, BarChart3, Copy, Check, Download, HelpCircle, XCircle, RefreshCw, ArrowRight, Flame, TrendingUp, Target, Sun, Moon, Monitor, Link2, Atom, Compass, History, Trash2, Clock, ChevronRight } from 'lucide-react';
+import { Camera, MessageCircle, BookOpen, Lightbulb, Send, Image as ImageIcon, CheckCircle2, Loader2, Sparkles, BookMarked, User, Bot, Settings, Key, Share2, Award, BarChart3, Copy, Check, Download, HelpCircle, XCircle, RefreshCw, ArrowRight, Flame, TrendingUp, Target, Sun, Moon, Monitor, Link2, Atom, Compass, History, Trash2, Clock, ChevronRight, ShieldCheck, AlertTriangle } from 'lucide-react';
 
 // --- KaTeX Loader & Math Renderer ---
 // CDNからKaTeXのCSSとJSを一度だけ動的に読み込み、LaTeX数式を美しく表示します
@@ -18,6 +18,15 @@ const useKatex = () => {
       link.rel = 'stylesheet';
       link.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
       document.head.appendChild(link);
+    }
+
+    // 端末に「コーポレート・ロゴ」が未インストールの場合のフォールバック用Webフォントを読み込み
+    if (!document.getElementById('corporate-logo-fallback-font')) {
+      const fontLink = document.createElement('link');
+      fontLink.id = 'corporate-logo-fallback-font';
+      fontLink.rel = 'stylesheet';
+      fontLink.href = 'https://fonts.googleapis.com/css2?family=M+PLUS+1p:wght@400;500;700;800&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap';
+      document.head.appendChild(fontLink);
     }
 
     let script = document.getElementById('katex-js');
@@ -133,76 +142,38 @@ const MathText = ({ text, katexLoaded }) => {
               throwOnError: false,
               strict: false,
             });
+            if (displayMode) {
+              return (
+                <span
+                  key={`math-${idx}`}
+                  className="block my-2 overflow-x-auto text-center"
+                  dangerouslySetInnerHTML={{ __html: html }}
+                />
+              );
+            }
             return (
               <span
-                key={idx}
-                className={displayMode ? 'block my-2 overflow-x-auto' : 'inline-block align-baseline mx-0.5'}
+                key={`math-${idx}`}
+                className="inline-block align-baseline mx-0.5"
                 dangerouslySetInnerHTML={{ __html: html }}
               />
             );
           } catch (e) {
-            return <span key={idx}>{part}</span>;
+            return <React.Fragment key={`math-err-${idx}`}>{part}</React.Fragment>;
           }
         }
 
-        return <React.Fragment key={idx}>{renderPlainWithBold(part, idx)}</React.Fragment>;
+        return <React.Fragment key={`plain-${idx}`}>{renderPlainWithBold(part, `plain-${idx}`)}</React.Fragment>;
       })}
     </>
   );
 };
 
-// --- API Helper (自動リサイズ＆圧縮でペイロード過大エラーを防止) ---
-const getBase64Data = (file, maxDimension = 1600, quality = 0.8) => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxDimension || height > maxDimension) {
-          if (width > height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
-          } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
-          }
-        }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
-
-        let currentQuality = quality;
-        let dataUrl = canvas.toDataURL('image/jpeg', currentQuality);
-
-        // Base64容量を適切なサイズに収めるため、大きい場合は段階的に圧縮
-        while (dataUrl.length > 3 * 1024 * 1024 && currentQuality > 0.3) {
-          currentQuality -= 0.15;
-          dataUrl = canvas.toDataURL('image/jpeg', currentQuality);
-        }
-
-        const mimeType = 'image/jpeg';
-        const data = dataUrl.split(',')[1];
-        resolve({ data, mimeType });
-      };
-      img.onerror = (error) => reject(error);
-      img.src = event.target.result;
-    };
-    reader.onerror = (error) => reject(error);
-  });
-};
-
-// APIキーのサニタイズと検証（全角文字や日本語混入によるfetchヘッダーエラーを防止）
+// APIキーのサニタイズと検証（空欄の場合は裏側API・自動認証モードとしてそのまま通す）
 const sanitizeAndValidateApiKey = (rawKey) => {
   const cleaned = (rawKey || '').replace(/[\s\u200B-\u200D\uFEFF]/g, '');
   if (!cleaned) {
-    throw new Error('Gemini APIキーが入力されていません。設定画面からAPIキーを入力してください。');
+    return '';
   }
   if (/[^\x21-\x7E]/.test(cleaned)) {
     throw new Error('APIキーに全角文字や日本語などの無効な文字が含まれています。半角英数字のキーのみを入力してください。');
@@ -210,15 +181,81 @@ const sanitizeAndValidateApiKey = (rawKey) => {
   return cleaned;
 };
 
-// Gemini API呼び出しヘルパー（廃止されたモデルで404が出た場合は最新の有効モデルへ自動フォールバック）
-const callGeminiGenerateContent = async (cleanKey, preferredModel, payload) => {
-  const fallbackModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
-  const primary = (preferredModel || '').trim() || 'gemini-3.5-flash-lite';
-  const candidates = [primary, ...fallbackModels.filter((m) => m !== primary)];
+// 指数バックオフ付きfetchヘルパー（一時的なスロットリング時に自動リトライ）
+const fetchWithBackoff = async (url, options, maxRetries = 3) => {
+  let delay = 1000;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const response = await fetch(url, options);
+    if (response.ok || (response.status !== 429 && response.status !== 503) || attempt === maxRetries) {
+      return response;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    delay *= 2;
+  }
+};
 
+// Gemini API呼び出しヘルパー（入力不要の裏側サーバープロキシ / 自動認証に対応）
+const callGeminiGenerateContent = async (cleanKey, preferredModel, payload) => {
+  const fallbackModels = ['gemini-3-flash-preview', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  const primary = (preferredModel || '').trim() || 'gemini-3-flash-preview';
+
+  // 1. カスタムAPIキーが未入力の場合：まず裏側のサーバーAPI (/api/gemini) を呼び出し、未設置環境では自動認証へフォールバック
+  if (!cleanKey) {
+    try {
+      const proxyRes = await fetchWithBackoff('/api/gemini', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: primary, payload }),
+      });
+
+      if (proxyRes.ok) {
+        return await proxyRes.json();
+      }
+
+      if (proxyRes.status !== 404 && proxyRes.status !== 405) {
+        const errData = await proxyRes.json().catch(() => ({}));
+        const errMsg = errData.error?.message || errData.error || proxyRes.statusText;
+        throw new Error(`Server API Error (${proxyRes.status}): ${errMsg}`);
+      }
+    } catch (proxyErr) {
+      if (proxyErr.message && proxyErr.message.startsWith('Server API Error')) {
+        throw proxyErr;
+      }
+      // /api/gemini が存在しない環境（プレビュー環境等）の場合は下の直接呼び出しへフォールバック
+    }
+
+    const runtimeCandidates = ['gemini-3-flash-preview', ...fallbackModels.filter((m) => m !== 'gemini-3-flash-preview')];
+    let lastRuntimeError = null;
+    for (const model of runtimeCandidates) {
+      const response = await fetchWithBackoff(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      if (response.ok) {
+        return await response.json();
+      }
+
+      const errData = await response.json().catch(() => ({}));
+      const errMsg = errData.error?.message || response.statusText;
+      lastRuntimeError = new Error(`Gemini Error (${response.status}): ${errMsg}`);
+
+      if (response.status !== 404) {
+        throw lastRuntimeError;
+      }
+    }
+    throw lastRuntimeError || new Error('AIサーバーとの通信に失敗しました。');
+  }
+
+  // 2. カスタムAPIキーが指定されている場合：そのキーで直接呼び出し
+  const candidates = [primary, ...fallbackModels.filter((m) => m !== primary)];
   let lastError = null;
   for (const model of candidates) {
-    const response = await fetch(
+    const response = await fetchWithBackoff(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
       {
         method: 'POST',
@@ -313,6 +350,7 @@ const normalizeAnalysisData = (raw) => {
         options: Array.isArray(q.options) && q.options.length >= 2
           ? q.options
           : ['選択肢A', '選択肢B', '選択肢C', '選択肢D'],
+        verification: q.verification || '',
         correctIndex: typeof q.correctIndex === 'number' && q.correctIndex >= 0 ? q.correctIndex : 0,
         explanation: q.explanation || '解説はありません。'
       }))
@@ -321,6 +359,7 @@ const normalizeAnalysisData = (raw) => {
           id: 1,
           question: raw.practiceQuestion,
           options: ['解答を確認して自己採点する（正解できた）', 'まだ少し不安・間違えた'],
+          verification: '',
           correctIndex: 0,
           explanation: raw.practiceAnswer || ''
         }]
@@ -602,9 +641,59 @@ const formatHistoryDate = (isoStr) => {
   }
 };
 
+// 画像ファイルをBase64データへ変換するヘルパー
+const getBase64Data = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error('画像の読み込みに失敗しました。'));
+        return;
+      }
+      const commaIdx = result.indexOf(',');
+      const data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+      resolve({
+        mimeType: file.type || 'image/jpeg',
+        data
+      });
+    };
+    reader.onerror = () => reject(new Error('画像ファイルの読み取りエラー'));
+    reader.readAsDataURL(file);
+  });
+
+// ES2015ターゲット環境でも警告が出ないよう安全に環境変数・グローバル変数を参照
+const getDefaultApiKey = () => {
+  try {
+    if (typeof process !== 'undefined' && process.env) {
+      return process.env.VITE_GEMINI_API_KEY || process.env.REACT_APP_GEMINI_API_KEY || '';
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.__GEMINI_API_KEY__ === 'string') {
+      return window.__GEMINI_API_KEY__;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+};
+
+const ENV_GEMINI_API_KEY = getDefaultApiKey();
+
 export default function App() {
   const katexLoaded = useKatex();
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('bansho_api_key') || '');
+  const [apiKey, setApiKey] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const urlKey = new URLSearchParams(window.location.search).get('k');
+      if (urlKey && urlKey.trim()) {
+        return urlKey.trim();
+      }
+    }
+    return localStorage.getItem('bansho_api_key') || ENV_GEMINI_API_KEY || '';
+  });
   const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('bansho_gemini_model') || 'gemini-3.5-flash-lite');
   const [userProfile, setUserProfile] = useState(() => loadUserProfile());
   const [themeMode, setThemeMode] = useState(() => localStorage.getItem('bansho_theme_mode') || 'light');
@@ -654,12 +743,15 @@ export default function App() {
     initialRestore.activeItem?.surveyAnswers || {}
   ); // { [surveyId]: score }
   const [isGeneratingMoreQuizzes, setIsGeneratingMoreQuizzes] = useState(false);
+  const [verifyingQuizIndex, setVerifyingQuizIndex] = useState(null);
+  const [quizVerifyResults, setQuizVerifyResults] = useState({}); // { [quizIndex]: { isValid, reason } }
 
   // 問題共有・インポートモーダル状態
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [sharePreviewMode, setSharePreviewMode] = useState('question'); // 'question' | 'result'
   const [generatedShareUrl, setGeneratedShareUrl] = useState('');
   const [copiedType, setCopiedType] = useState(null); // 'text' | 'url' | null
+  const [copiedKeyLink, setCopiedKeyLink] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importCodeInput, setImportCodeInput] = useState('');
   const [importError, setImportError] = useState('');
@@ -671,9 +763,16 @@ export default function App() {
   const [isChatting, setIsChatting] = useState(false);
   const chatEndRef = useRef(null);
 
-  // 設定をlocalStorageに自動保存（スマホで毎回入力する手間を削減）
+  // 設定をlocalStorageに自動保存（URLの ?k=... で渡された場合はアドレスバーから消去）
   useEffect(() => {
     localStorage.setItem('bansho_api_key', apiKey);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('k')) {
+        url.searchParams.delete('k');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    }
   }, [apiKey]);
 
   useEffect(() => {
@@ -707,6 +806,7 @@ export default function App() {
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      document.title = '物理わかるくん';
     }
   }, [isDark]);
 
@@ -854,6 +954,8 @@ export default function App() {
     setAnalysisResult(item.analysisResult);
     setUserAnswers(item.userAnswers || {});
     setSurveyAnswers(item.surveyAnswers || {});
+    setQuizVerifyResults({});
+    setVerifyingQuizIndex(null);
     setChatHistory(item.chatHistory || []);
     setImageFile(null);
     setImagePreviewUrl(null);
@@ -940,6 +1042,8 @@ export default function App() {
     setAnalysisResult(null);
     setUserAnswers({});
     setSurveyAnswers({});
+    setQuizVerifyResults({});
+    setVerifyingQuizIndex(null);
     setActiveTab('analysis');
     setChatHistory([]);
 
@@ -970,24 +1074,28 @@ export default function App() {
     {
       "question": "確認用4択問題1（指定難易度に合わせた物理問題）",
       "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
+      "verification": "【自己検算ステップ】①使う物理法則と立式 → ②途中の文字式・数値計算 → ③単位（次元）と符号の検算 → ④正解となる選択肢の文字列とインデックス(0〜3)の照合確認",
       "correctIndex": 0,
       "explanation": "なぜその選択肢が正解なのか（立式の根拠・途中計算・単位や符号の考え方）と、他の選択肢が間違いである理由の丁寧な解説"
     },
     {
       "question": "確認用4択問題2（指定難易度に合わせた別角度の問題）",
       "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
+      "verification": "【自己検算ステップ】①立式 → ②途中計算 → ③単位・符号チェック → ④正解インデックス照合",
       "correctIndex": 1,
       "explanation": "丁寧な解説"
     },
     {
       "question": "確認用4択問題3（指定難易度の中でも特に本質理解が深まる物理の良問）",
       "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
+      "verification": "【自己検算ステップ】①立式 → ②途中計算 → ③単位・符号チェック → ④正解インデックス照合",
       "correctIndex": 2,
       "explanation": "丁寧な解説"
     }
   ]
 }
 ${activeDiff.promptRule}${goalContext}
+※【最重要・計算ミス防止ルール】必ず各問題で 'correctIndex' を出力する「前」に、'verification' フィールド内で実際にゼロから立式・計算・単位（次元）チェックを行い、算出した答えが 'options[correctIndex]' と完全に一致していることを検算してから番号を確定させてください。
 ※keySymbolsには、その板書や公式に登場する重要な文字記号（$F, m, a, v, T, Q, V, I, R, \\lambda, f$ など）を3〜6個抽出して意味と単位をまとめてください。
 ※correctIndexは0〜3の整数にしてください。
 ※問題文・選択肢（options）・解説・要点・記号のすべてにおいて、数式や物理量・分数・添字・単位・ギリシャ文字を書く場合は必ず $...$ のLaTeX形式で囲み（例: $F = ma$, $\\frac{1}{2}mv^2$）、JSON文字列内ではバックスラッシュを必ず二重（例: \\\\frac{3}{2}）にエスケープしてください。`;
@@ -1031,9 +1139,9 @@ ${activeDiff.promptRule}${goalContext}
       setAnalysisResult({
         title: "解析エラー",
         field: "エラー",
-        summary: ["通信または設定エラーが発生しました。"],
+        summary: ["通信またはサーバー設定エラーが発生しました。"],
         keySymbols: [],
-        explanation: `APIキーが設定されていないか、利用制限・モデル名エラーが発生している可能性があります。\n\n【詳細】\n${err.message}`,
+        explanation: `サーバー通信または利用制限・モデル設定のエラーが発生しました。少し時間をおいて再度お試しください。\n\n【詳細】\n${err.message}`,
         quizzes: []
       });
     } finally {
@@ -1073,7 +1181,7 @@ ${activeDiff.promptRule}${goalContext}
       const goalContext = userProfile.studyGoal.trim()
         ? `\n※学習者の目標・メモ: 「${userProfile.studyGoal.trim()}」`
         : '';
-      const prompt = `高校物理の単元「${analysisResult.title}」（分野：${analysisResult.field || '高校物理'}）および以下の解説内容に基づき、先ほどとは切り口を変えた新しい物理の4択確認問題を3問作成してください。\n\n${targetDiff.promptRule}${goalContext}\n\n【解説内容】\n${analysisResult.explanation}\n\n以下のJSON形式のみで出力してください:\n{"quizzes":[{"question":"...","options":["A","B","C","D"],"correctIndex":0,"explanation":"..."}]}\n※物理の問題文・選択肢（options）・解説のすべてで、数式や物理量・分数は必ず $...$ で囲み（例: $\\frac{1}{2}mv^2$）、バックスラッシュは二重（\\\\frac）にエスケープしてください。`;
+      const prompt = `高校物理の単元「${analysisResult.title}」（分野：${analysisResult.field || '高校物理'}）および以下の解説内容に基づき、先ほどとは切り口を変えた新しい物理の4択確認問題を3問作成してください。\n\n${targetDiff.promptRule}${goalContext}\n\n【解説内容】\n${analysisResult.explanation}\n\n以下のJSON形式のみで出力してください:\n{"quizzes":[{"question":"...","options":["A","B","C","D"],"verification":"【自己検算】①立式 → ②途中計算 → ③単位・符号チェック → ④正解番号照合","correctIndex":0,"explanation":"..."}]}\n※必ず各問題で correctIndex を決める「前」に verification 欄でゼロから計算・検算を行い、算出した答えと options[correctIndex] が一致していることを確認してください。\n※物理の問題文・選択肢（options）・解説のすべてで、数式や物理量・分数は必ず $...$ で囲み（例: $\\frac{1}{2}mv^2$）、バックスラッシュは二重（\\\\frac）にエスケープしてください。`;
 
       const data = await callGeminiGenerateContent(cleanKey, geminiModel, {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -1084,11 +1192,108 @@ ${activeDiff.promptRule}${goalContext}
       const normalized = normalizeAnalysisData({ ...analysisResult, quizzes: parsed.quizzes, difficulty: targetDiff.id });
       setAnalysisResult(normalized);
       setUserAnswers({});
+      setQuizVerifyResults({});
+      setVerifyingQuizIndex(null);
     } catch (err) {
       setChatHistory(prev => [...prev, { role: 'model', text: `問題の再生成中にエラーが起きました: ${err.message}` }]);
       setActiveTab('chat');
     } finally {
       setIsGeneratingMoreQuizzes(false);
+    }
+  };
+
+  // 個別の問題に対する「AI再検算チェック＆自動修正」機能
+  const handleVerifyAndFixQuiz = async (qIdx) => {
+    const targetQuiz = quizzes[qIdx];
+    if (!targetQuiz || verifyingQuizIndex !== null) return;
+
+    setVerifyingQuizIndex(qIdx);
+    try {
+      const cleanKey = sanitizeAndValidateApiKey(apiKey);
+      const optionLabels = ['A', 'B', 'C', 'D'];
+      const optionsText = (targetQuiz.options || [])
+        .map((opt, i) => `${optionLabels[i] || i} (index=${i}): ${opt}`)
+        .join('\n');
+
+      const verifyPrompt = `あなたは高校物理の厳密な「問題検算官」です。以下の4択物理問題について、現在設定されている正解と解説に計算ミス・符号ミス・単位ミス・選択肢と正解番号のズレ・問題文の条件不足がないかをゼロから独立して解き直して検証してください。
+
+【検証対象の問題（単元: ${analysisResult?.title || '高校物理'}）】
+問題文: ${targetQuiz.question}
+選択肢一覧:
+${optionsText}
+現在設定されている正解: ${optionLabels[targetQuiz.correctIndex] || targetQuiz.correctIndex} (index=${targetQuiz.correctIndex}: ${targetQuiz.options?.[targetQuiz.correctIndex] || ''})
+現在の解説: ${targetQuiz.explanation}
+
+【出力JSON形式（必ずこの形式のみで出力）】
+{
+  "stepByStepCheck": "ゼロから自分で立式・計算・次元解析・符号確認を行った検算プロセス",
+  "isValid": true,
+  "reason": "生徒向けの簡潔で安心感のある検算結果メッセージ（正しい場合はなぜ正しいかの要点、誤りがあった場合はどこにミスがありどう修正したかの説明）",
+  "correctedQuiz": {
+    "question": "修正後の問題文（問題文自体に不備がない場合は元のまま）",
+    "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
+    "correctIndex": 0,
+    "explanation": "修正後の正確な解説"
+  }
+}
+※現在の正解・選択肢・解説がすべて物理的・数学的に正しければ "isValid": true にしてください。少しでも計算ミス・符号ミス・正解番号の不一致・条件不足がある場合は "isValid": false とし、必ず correctedQuiz に完全に正しい4択問題を入れてください。
+※数式や単位は必ず $...$ で囲み、JSON内のバックスラッシュは二重（\\\\frac 等）にエスケープしてください。`;
+
+      const data = await callGeminiGenerateContent(cleanKey, geminiModel, {
+        contents: [{ role: 'user', parts: [{ text: verifyPrompt }] }],
+        generationConfig: { responseMimeType: 'application/json' }
+      });
+      const parsed = extractAndParseJson(data.candidates[0].content.parts[0].text);
+
+      if (parsed.isValid === false && parsed.correctedQuiz && Array.isArray(parsed.correctedQuiz.options)) {
+        const fixed = {
+          ...targetQuiz,
+          question: parsed.correctedQuiz.question || targetQuiz.question,
+          options: parsed.correctedQuiz.options,
+          correctIndex: typeof parsed.correctedQuiz.correctIndex === 'number' ? parsed.correctedQuiz.correctIndex : targetQuiz.correctIndex,
+          explanation: parsed.correctedQuiz.explanation || targetQuiz.explanation,
+          verification: parsed.stepByStepCheck || targetQuiz.verification
+        };
+
+        setAnalysisResult((prev) => {
+          if (!prev || !Array.isArray(prev.quizzes)) return prev;
+          const nextQuizzes = prev.quizzes.map((item, idx) => (idx === qIdx ? fixed : item));
+          return { ...prev, quizzes: nextQuizzes };
+        });
+
+        // 誤りが見つかり自動修正された場合は、その問題の解答選択をリセットして解き直せるようにする
+        setUserAnswers((prev) => {
+          const next = { ...prev };
+          delete next[qIdx];
+          return next;
+        });
+
+        setQuizVerifyResults((prev) => ({
+          ...prev,
+          [qIdx]: {
+            isValid: false,
+            reason: parsed.reason || '計算や選択肢の整合性に誤りが見つかったため、正しい問題・正解に自動修正しました。'
+          }
+        }));
+      } else {
+        setQuizVerifyResults((prev) => ({
+          ...prev,
+          [qIdx]: {
+            isValid: true,
+            reason: parsed.reason || '立式・符号・単位および正解番号のすべてに誤りがないことを確認しました！'
+          }
+        }));
+      }
+    } catch (err) {
+      setQuizVerifyResults((prev) => ({
+        ...prev,
+        [qIdx]: {
+          isValid: null,
+          reason: `再検算中に通信エラーが発生しました: ${err.message}`
+        }
+      }));
+    } finally {
+      setVerifyingQuizIndex(null);
     }
   };
 
@@ -1124,7 +1329,7 @@ ${activeDiff.promptRule}${goalContext}
     if (!analysisResult) return '';
     const labels = ['A', 'B', 'C', 'D'];
     const quizDiff = DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo;
-    let text = `⚛️【物理AI学習クイズ共有】${analysisResult.title}\n`;
+    let text = `⚛️【物理わかるくん クイズ共有】${analysisResult.title}\n`;
     text += `📘 分野: ${analysisResult.field || '高校物理'} / 難易度: ${quizDiff.label}\n`;
     if (hasQuizProgress) {
       text += `🏆 作成者の理解度スコア: ${masteryScore}点（正答率 ${accuracyRate}%）\n`;
@@ -1452,49 +1657,94 @@ ${activeDiff.promptRule}${goalContext}
           </div>
         </div>
 
-        {/* Gemini APIキー設定 */}
+        {/* Gemini APIキー設定（裏側自動処理対応） */}
         <div className="space-y-3">
-          <div>
-            <label className={`block text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>Gemini APIキー</label>
-            <div className="relative">
-              <Key className={`w-4 h-4 absolute left-3 top-3 ${isDark ? 'text-slate-500' : 'text-gray-400'}`} />
-              <input 
-                type="password"
-                placeholder="AIza... (Gemini APIキーを入力)"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:border-emerald-500 ${
-                  isDark
-                    ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-500'
-                    : 'bg-white border-gray-300 text-gray-900'
-                }`}
-              />
-            </div>
-            {/[^\x21-\x7E]/.test(apiKey.replace(/[\s\u200B-\u200D\uFEFF]/g, '')) && (
-              <p className={`text-xs font-medium mt-1 ${isDark ? 'text-rose-400' : 'text-red-600'}`}>
-                ※APIキーに全角文字や日本語が含まれています。半角英数字のキーのみを入力してください。
+          <div className={`p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
+            isDark
+              ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}>
+            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-extrabold">APIキー入力不要（裏側で自動処理中）</p>
+              <p className={`text-[11px] mt-0.5 ${isDark ? 'text-emerald-300/80' : 'text-emerald-700'}`}>
+                キーを入力しなくても、そのままノート撮影・AI解説・質問を利用できます。
               </p>
-            )}
+            </div>
           </div>
-          <div>
-            <label className={`block text-xs font-bold mb-1 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>使用モデル（マルチモーダル対応）</label>
-            <select
-              value={geminiModel}
-              onChange={(e) => setGeminiModel(e.target.value)}
-              className={`w-full px-3 py-2.5 text-xs border rounded-xl focus:outline-none focus:border-emerald-500 ${
-                isDark
-                  ? 'bg-slate-800 border-slate-700 text-slate-200'
-                  : 'bg-white border-gray-300 text-gray-700'
-              }`}
-            >
-              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高速・推奨）</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash（高精度）</option>
-              <option value="gemini-4-hydrogen">gemini-4-hydrogen（最新世代）</option>
-            </select>
-          </div>
-          <p className={`text-xs leading-relaxed ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>
-            ※入力したキーはこの端末のブラウザ内に自動保存されます。Google AI Studioで発行したGemini APIキーを入力してください。
-          </p>
+
+          <details className={`rounded-xl border p-3 ${
+            isDark ? 'bg-slate-800/60 border-slate-700' : 'bg-gray-50 border-gray-200'
+          }`}>
+            <summary className={`text-xs font-bold cursor-pointer select-none ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>
+              詳細・カスタムAPIキー設定（通常は変更不要）
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>
+                  個人用 Gemini APIキー（任意・空欄でOK）
+                </label>
+                <div className="relative">
+                  <Key className={`w-4 h-4 absolute left-3 top-3 ${isDark ? 'text-slate-500' : 'text-gray-400'}`} />
+                  <input 
+                    type="password"
+                    placeholder="空欄のまま裏側APIを使用"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                      isDark
+                        ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-500'
+                        : 'bg-white border-gray-300 text-gray-900'
+                    }`}
+                  />
+                </div>
+                {/[^\x21-\x7E]/.test(apiKey.replace(/[\s\u200B-\u200D\uFEFF]/g, '')) && (
+                  <p className={`text-xs font-medium mt-1 ${isDark ? 'text-rose-400' : 'text-red-600'}`}>
+                    ※APIキーに全角文字や日本語が含まれています。半角英数字のキーのみを入力してください。
+                  </p>
+                )}
+              </div>
+              {apiKey.trim() && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const autoUrl = `${window.location.origin}${window.location.pathname}?k=${encodeURIComponent(apiKey.trim())}`;
+                    try {
+                      await navigator.clipboard.writeText(autoUrl);
+                      setCopiedKeyLink(true);
+                      setTimeout(() => setCopiedKeyLink(false), 2500);
+                    } catch {
+                      // ignore clipboard error
+                    }
+                  }}
+                  className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    isDark
+                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300'
+                      : 'bg-emerald-50/70 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  {copiedKeyLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                  <span>{copiedKeyLink ? '自動登録リンクをコピーしました！' : 'スマホ用「APIキー自動登録リンク」をコピー'}</span>
+                </button>
+              )}
+              <div>
+                <label className={`block text-xs font-bold mb-1 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>使用モデル</label>
+                <select
+                  value={geminiModel}
+                  onChange={(e) => setGeminiModel(e.target.value)}
+                  className={`w-full px-3 py-2.5 text-xs border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                    isDark
+                      ? 'bg-slate-800 border-slate-700 text-slate-200'
+                      : 'bg-white border-gray-300 text-gray-700'
+                  }`}
+                >
+                  <option value="gemini-3-flash-preview">gemini-3-flash-preview（標準・高速）</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（軽量高速）</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash（高精度）</option>
+                </select>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     );
@@ -1503,28 +1753,6 @@ ${activeDiff.promptRule}${goalContext}
   // ノート撮影・アップロードUI（スマホの「スキャン」タブとPC左ペインで共用）
   const renderUploadArea = (isMobileLayout = false) => (
     <div className="flex flex-col space-y-4">
-      {/* スマホでAPIキー未設定の場合のクイック設定バナー */}
-      {isMobileLayout && !apiKey.trim() && (
-        <button
-          type="button"
-          onClick={() => setIsSettingsOpen(true)}
-          className={`w-full border rounded-2xl p-4 flex items-center justify-between text-left active:scale-[0.99] transition-transform ${
-            isDark ? 'bg-amber-950/40 border-amber-800/80' : 'bg-amber-50 border-amber-200'
-          }`}
-        >
-          <div className="flex items-center gap-3">
-            <div className={`p-2.5 rounded-xl shrink-0 ${isDark ? 'bg-amber-900/60 text-amber-300' : 'bg-amber-100 text-amber-700'}`}>
-              <Key className="w-5 h-5" />
-            </div>
-            <div>
-              <p className={`text-sm font-bold ${isDark ? 'text-amber-200' : 'text-amber-950'}`}>最初にGemini APIキーを設定しよう</p>
-              <p className={`text-xs mt-0.5 ${isDark ? 'text-amber-400' : 'text-amber-700'}`}>Google AI Studioで発行したキーを登録できます</p>
-            </div>
-          </div>
-          <ArrowRight className={`w-5 h-5 shrink-0 ${isDark ? 'text-amber-400' : 'text-amber-600'}`} />
-        </button>
-      )}
-
       {/* 画像プレビューまたはスキャン案内カード */}
       {imagePreviewUrl ? (
         <div className={`relative rounded-2xl overflow-hidden border-2 shadow-sm ${
@@ -1824,7 +2052,7 @@ ${activeDiff.promptRule}${goalContext}
             <Atom className="text-white w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <h1 className={`text-base font-extrabold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-950'}`}>物理伴走チューターAI</h1>
+            <h1 className={`text-base font-extrabold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-950'}`}>物理わかるくん</h1>
           </div>
         </div>
 
@@ -1872,12 +2100,9 @@ ${activeDiff.promptRule}${goalContext}
                 ? 'bg-slate-800 active:bg-slate-700 text-slate-200 border-slate-700'
                 : 'bg-gray-100 active:bg-gray-200 text-gray-700 border-gray-200'
             }`}
-            title="API・学習設定"
+            title="学習・外観設定"
           >
             <Settings className="w-4 h-4" />
-            {!apiKey.trim() && (
-              <span className={`absolute -top-1 -right-1 w-2.5 h-2.5 bg-rose-500 rounded-full ring-2 ${isDark ? 'ring-slate-900' : 'ring-white'}`} />
-            )}
           </button>
         </div>
       </header>
@@ -1892,7 +2117,7 @@ ${activeDiff.promptRule}${goalContext}
               <Atom className="text-white w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h1 className={`text-lg font-bold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-900'}`}>物理伴走チューターAI</h1>
+              <h1 className={`text-lg font-bold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-900'}`}>物理わかるくん</h1>
               <p className={`text-[11px] font-medium ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`}>力学・熱・波動・電磁気・原子対応</p>
             </div>
           </div>
@@ -2052,7 +2277,7 @@ ${activeDiff.promptRule}${goalContext}
             <div className={`p-4 rounded-2xl border shadow-2xs space-y-3 ${
               isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200/80'
             }`}>
-              <p className={`text-xs font-bold uppercase tracking-wider ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>物理伴走チューターAIの使い方</p>
+              <p className={`text-xs font-bold uppercase tracking-wider ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>物理わかるくんの使い方</p>
               <div className="flex items-start gap-3">
                 <span className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
                   isDark ? 'bg-emerald-950 text-emerald-300' : 'bg-emerald-100 text-emerald-700'
@@ -2458,6 +2683,8 @@ ${activeDiff.promptRule}${goalContext}
                       const isAnswered = selectedIdx !== undefined;
                       const isCorrect = selectedIdx === q.correctIndex;
                       const optionLabels = ['A', 'B', 'C', 'D'];
+                      const verifyResult = quizVerifyResults[qIdx];
+                      const isVerifyingThis = verifyingQuizIndex === qIdx;
 
                       return (
                         <div key={qIdx} className={`p-4 sm:p-6 rounded-2xl shadow-xs border space-y-3.5 ${
@@ -2533,6 +2760,82 @@ ${activeDiff.promptRule}${goalContext}
                               <MathText text={q.explanation} katexLoaded={katexLoaded} />
                             </div>
                           )}
+
+                          {/* AI検算チェックボタン＆検算レポート */}
+                          <div className={`pt-2 border-t flex flex-col gap-2.5 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-gray-400'}`}>
+                                {verifyResult?.isValid === true
+                                  ? '検算官AIによるダブルチェック済み'
+                                  : '答えや式変形に違和感があるときは再検算できます'}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={verifyingQuizIndex !== null}
+                                onClick={() => handleVerifyAndFixQuiz(qIdx)}
+                                className={`shrink-0 text-xs font-bold px-3 py-1.5 rounded-xl border flex items-center gap-1.5 transition-all disabled:opacity-50 ${
+                                  verifyResult?.isValid === true
+                                    ? isDark
+                                      ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+                                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                    : isDark
+                                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                                      : 'bg-gray-50 hover:bg-gray-100 border-gray-200 text-gray-700'
+                                }`}
+                              >
+                                {isVerifyingThis ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                                    <span>検算中...</span>
+                                  </>
+                                ) : verifyResult?.isValid === true ? (
+                                  <>
+                                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                                    <span>AI検算済み（再確認）</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-500" />
+                                    <span>この答えおかしくない？AI再検算</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+
+                            {verifyResult && (
+                              <div className={`p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
+                                verifyResult.isValid === true
+                                  ? isDark
+                                    ? 'bg-emerald-950/40 border-emerald-800/80 text-emerald-200'
+                                    : 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
+                                  : verifyResult.isValid === false
+                                    ? isDark
+                                      ? 'bg-amber-950/40 border-amber-800/80 text-amber-200'
+                                      : 'bg-amber-50 border-amber-200 text-amber-950'
+                                    : isDark
+                                      ? 'bg-rose-950/40 border-rose-800/80 text-rose-200'
+                                      : 'bg-rose-50 border-rose-200 text-rose-900'
+                              }`}>
+                                {verifyResult.isValid === true ? (
+                                  <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                                ) : (
+                                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                                )}
+                                <div className="space-y-1">
+                                  <p className="font-extrabold">
+                                    {verifyResult.isValid === true
+                                      ? 'AI検算結果：立式・計算・正解番号すべて正確です'
+                                      : verifyResult.isValid === false
+                                        ? 'AI検算結果：誤りを検出し、正しい問題・選択肢に自動修正しました！'
+                                        : '検算エラー'}
+                                  </p>
+                                  <div>
+                                    <MathText text={verifyResult.reason} katexLoaded={katexLoaded} />
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -2883,7 +3186,7 @@ ${activeDiff.promptRule}${goalContext}
               {sharePreviewMode === 'question' ? (
                 <div className="bg-gradient-to-br from-emerald-600 to-teal-700 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-3">
                   <div className="flex items-center justify-between text-xs text-emerald-100">
-                    <span className="font-bold tracking-wider">物理伴走チューターAI 共有ドリル</span>
+                    <span className="font-bold tracking-wider">物理わかるくん 共有ドリル</span>
                     <span className="bg-white/20 px-2 py-0.5 rounded-full font-bold">
                       {(DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo).label}・全{quizzes.length}問
                     </span>
@@ -3035,9 +3338,15 @@ ${activeDiff.promptRule}${goalContext}
       )}
       
       {/* 
-        Tailwind custom animation classes injected via style tag for simplicity in single file 
+        Tailwind custom animation classes & Corporate Logo font stack injected via style tag 
       */}
       <style dangerouslySetInnerHTML={{__html: `
+        body, button, input, textarea, select, .font-sans {
+          font-family: 'Corporate Logo ver3', 'Corporate Logo ver2', 'Corporate Logo', 'コーポレート・ロゴ ver3', 'コーポレート・ロゴ ver2', 'コーポレート・ロゴ', 'M PLUS 1p', 'Zen Kaku Gothic New', sans-serif !important;
+        }
+        h1, h2, h3 {
+          letter-spacing: 0.02em;
+        }
         @keyframes fadeIn {
           from { opacity: 0; transform: translateY(8px); }
           to { opacity: 1; transform: translateY(0); }
