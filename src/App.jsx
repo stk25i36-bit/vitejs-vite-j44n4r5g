@@ -641,25 +641,85 @@ const formatHistoryDate = (isoStr) => {
   }
 };
 
-// 画像ファイルをBase64データへ変換するヘルパー
+// スマホの高画質写真でもVercelの4.5MB通信上限(413エラー)を超えないよう自動リサイズ＆JPEG圧縮するヘルパー
 const getBase64Data = (file) =>
   new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result;
-      if (typeof result !== 'string') {
-        reject(new Error('画像の読み込みに失敗しました。'));
-        return;
-      }
-      const commaIdx = result.indexOf(',');
-      const data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-      resolve({
-        mimeType: file.type || 'image/jpeg',
-        data
-      });
+    const fallbackWithFileReader = () => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result;
+        if (typeof result !== 'string') {
+          reject(new Error('画像の読み込みに失敗しました。'));
+          return;
+        }
+        const commaIdx = result.indexOf(',');
+        const data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+        resolve({
+          mimeType: file.type || 'image/jpeg',
+          data,
+          compressedSizeKB: Math.round((data.length * 0.75) / 1024)
+        });
+      };
+      reader.onerror = () => reject(new Error('画像ファイルの読み取りエラー'));
+      reader.readAsDataURL(file);
     };
-    reader.onerror = () => reject(new Error('画像ファイルの読み取りエラー'));
-    reader.readAsDataURL(file);
+
+    try {
+      const img = new Image();
+      const objectUrl = URL.createObjectURL(file);
+
+      img.onload = () => {
+        URL.revokeObjectURL(objectUrl);
+        try {
+          const renderCompressed = (maxDim, quality) => {
+            let { width, height } = img;
+            if (width > maxDim || height > maxDim) {
+              if (width > height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            // 透過PNG等が黒塗りにならないよう白背景で初期化
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            const dataUrl = canvas.toDataURL('image/jpeg', quality);
+            return dataUrl.split(',')[1];
+          };
+
+          // 手書き数式がくっきり読める解像度(1280px・品質0.8)で圧縮（通常150〜400KB程度）
+          let base64 = renderCompressed(1280, 0.8);
+          // 万が一まだ2.5MBを超える超高密度画像の場合はさらに軽量化
+          if (base64.length > 2.5 * 1024 * 1024) {
+            base64 = renderCompressed(960, 0.65);
+          }
+
+          resolve({
+            mimeType: 'image/jpeg',
+            data: base64,
+            compressedSizeKB: Math.round((base64.length * 0.75) / 1024)
+          });
+        } catch {
+          fallbackWithFileReader();
+        }
+      };
+
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        fallbackWithFileReader();
+      };
+
+      img.src = objectUrl;
+    } catch {
+      fallbackWithFileReader();
+    }
   });
 
 // ES2015ターゲット環境でも警告が出ないよう安全に環境変数・グローバル変数を参照
@@ -724,7 +784,7 @@ export default function App() {
   
   const [imageFile, setImageFile] = useState(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState(null);
-  const [imageData, setImageData] = useState(null); // { mimeType, data }
+  const [imageData, setImageData] = useState(null); // { mimeType, data, compressedSizeKB }
   
   // スマホでは 'scan' | 'analysis' | 'quiz' | 'chat' の4タブで切り替え
   const [activeTab, setActiveTab] = useState('scan');
@@ -861,7 +921,6 @@ export default function App() {
           setSurveyAnswers({});
           setChatHistory(initialChats);
           setActiveTab('quiz');
-          // アドレスバーの長いクエリパラメータを消去して見た目をスッキリさせる
           window.history.replaceState({}, '', window.location.pathname);
         }
       } catch (err) {
@@ -913,12 +972,13 @@ export default function App() {
   }, [currentStudyId]);
 
   useEffect(() => {
-    if (!currentStudyId || !analysisResult || analysisResult.field === 'エラー') return;
+    if (!currentStudyId || !analysisResult) return;
     setStudyHistory((prev) => {
       const idx = prev.findIndex((item) => item.id === currentStudyId);
-      const updatedItem = {
-        id: currentStudyId,
-        updatedAt: idx >= 0 ? prev[idx].updatedAt : new Date().toISOString(),
+      if (idx === -1) return prev;
+      const updated = [...prev];
+      updated[idx] = {
+        ...updated[idx],
         analysisResult,
         userAnswers,
         surveyAnswers,
@@ -926,16 +986,12 @@ export default function App() {
         masteryScore,
         hasQuizProgress
       };
-      const nextList =
-        idx >= 0
-          ? prev.map((item, i) => (i === idx ? updatedItem : item))
-          : [updatedItem, ...prev].slice(0, MAX_HISTORY_ITEMS);
       try {
-        localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(nextList));
+        localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(updated));
       } catch {
-        // ignore storage quota error
+        // ignore storage error
       }
-      return nextList;
+      return updated;
     });
   }, [currentStudyId, analysisResult, userAnswers, surveyAnswers, chatHistory, masteryScore, hasQuizProgress]);
 
@@ -943,181 +999,182 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(studyHistory));
     } catch {
-      // ignore storage quota error
+      // ignore storage error
     }
   }, [studyHistory]);
 
-  // 履歴から過去の学習データを復元する
-  const handleSelectHistoryItem = (item) => {
-    if (!item || !item.analysisResult) return;
-    setCurrentStudyId(item.id);
-    setAnalysisResult(item.analysisResult);
-    setUserAnswers(item.userAnswers || {});
-    setSurveyAnswers(item.surveyAnswers || {});
-    setQuizVerifyResults({});
-    setVerifyingQuizIndex(null);
-    setChatHistory(item.chatHistory || []);
-    setImageFile(null);
-    setImagePreviewUrl(null);
-    setImageData(null);
-    setConfirmDeleteId(null);
-    setActiveTab('analysis');
-  };
-
-  // 履歴アイテムの削除
-  const handleDeleteHistoryItem = (id) => {
-    setStudyHistory((prev) => {
-      const next = prev.filter((item) => item.id !== id);
-      if (currentStudyId === id) {
-        if (next.length > 0) {
-          const fallback = next[0];
-          setCurrentStudyId(fallback.id);
-          setAnalysisResult(fallback.analysisResult);
-          setUserAnswers(fallback.userAnswers || {});
-          setSurveyAnswers(fallback.surveyAnswers || {});
-          setChatHistory(fallback.chatHistory || []);
-        } else {
-          setCurrentStudyId(null);
-          setAnalysisResult(null);
-          setUserAnswers({});
-          setSurveyAnswers({});
-          setChatHistory([]);
-        }
-      }
-      return next;
-    });
-    setConfirmDeleteId(null);
-  };
-
-  const getMasteryInfo = (score) => {
-    if (score >= 85) return { rank: 'S', label: '完全マスター！', color: 'text-emerald-600', stroke: '#059669', bg: 'bg-emerald-50 border-emerald-200' };
-    if (score >= 65) return { rank: 'A', label: 'あと一歩で完璧！', color: 'text-blue-600', stroke: '#2563eb', bg: 'bg-blue-50 border-blue-200' };
-    if (score >= 40) return { rank: 'B', label: '基礎定着中！', color: 'text-amber-600', stroke: '#d97706', bg: 'bg-amber-50 border-amber-200' };
-    return { rank: 'C', label: 'これから伸ばそう！', color: 'text-rose-600', stroke: '#e11d48', bg: 'bg-rose-50 border-rose-200' };
-  };
-
-  const getMetaCognitionFeedback = () => {
-    if (answeredQuizCount === 0 && answeredSurveyCount === 0) {
-      return 'まずは確認問題とアンケートに答えて、今の理解度を数値化してみよう！';
-    }
-    if (answeredQuizCount > 0 && answeredSurveyCount > 0) {
-      if (accuracyRate >= 67 && surveyRate < 50) {
-        return '【謙虚な実力者タイプ】実は問題にはしっかり正解できているよ！自信を持って大丈夫。';
-      }
-      if (accuracyRate < 67 && surveyRate >= 70) {
-        return '【わかったつもり注意報】感覚的には理解できていても、実戦問題に少し穴があるかも！間違えた問題の解説を見直そう。';
-      }
-      if (accuracyRate >= 80 && surveyRate >= 75) {
-        return '【アウトプット準備完了】実力も自信もバッチリ！ぜひ友達に問題を共有して教え合ってみよう。';
-      }
-    }
-    return '間違えた問題や不安な項目は、そのままAIチューターに質問して潰しておこう！';
-  };
-
-  const handleImageUpload = async (e) => {
+  // 画像選択時のハンドラー（自動で軽量圧縮して413エラーを防止）
+  const handleImageChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setImageFile(file);
-    setImagePreviewUrl(URL.createObjectURL(file));
+
     try {
-      const base64 = await getBase64Data(file);
-      setImageData(base64);
-      analyzeImage(base64);
+      setImageFile(file);
+      const previewUrl = URL.createObjectURL(file);
+      setImagePreviewUrl(previewUrl);
+      const compressed = await getBase64Data(file);
+      setImageData(compressed);
     } catch (err) {
-      setAnalysisResult({
-        title: "読み込みエラー",
-        field: "エラー",
-        summary: ["画像の読み込みに失敗しました。"],
-        keySymbols: [],
-        explanation: "別の画像ファイルでもう一度お試しください。",
-        quizzes: []
-      });
-      setActiveTab('analysis');
+      alert(err.message || '画像の読み込みに失敗しました。');
     }
-    e.target.value = '';
   };
 
-  const analyzeImage = async (base64) => {
-    setIsAnalyzing(true);
-    setAnalysisResult(null);
+  // サンプル物理問題で即座に動作確認するハンドラー
+  const handleLoadSample = () => {
+    const sampleData = normalizeAnalysisData({
+      title: 'なめらかな斜面上の物体の運動（力学）',
+      field: '力学（運動方程式）',
+      summary: [
+        '斜面に沿って下向きを正の向き（$x$ 軸）にとり、重力を斜面に平行な成分 $mg\\sin\\theta$ と垂直な成分 $mg\\cos\\theta$ に分解する。',
+        '垂直抗力 $N$ は斜面に垂直な方向のつり合いより $N = mg\\cos\\theta$ となる。',
+        '斜面に沿った運動方程式は $ma = mg\\sin\\theta$ となり、加速度は質量 $m$ によらず $a = g\\sin\\theta$ で一定になる。'
+      ],
+      keySymbols: [
+        { symbol: '$m$', meaning: '物体の質量', unit: '$\\mathrm{kg}$' },
+        { symbol: '$g$', meaning: '重力加速度の大きさ', unit: '$\\mathrm{m/s^2}$' },
+        { symbol: '$\\theta$', meaning: '水平面と斜面のなす角', unit: '$\\mathrm{rad}$ または ${}^\\circ$' },
+        { symbol: '$N$', meaning: '斜面から受ける垂直抗力', unit: '$\\mathrm{N}$' }
+      ],
+      explanation: '斜面の問題では**「座標軸のとり方」**が最大のポイントです。\n\n1. **座標軸の設定**: 物体は斜面に沿って動くので、斜面に平行（下向き）を $x$ 軸、斜面に垂直（上向き）を $y$ 軸にとります。\n2. **力の分解**: 重力 $mg$（鉛直下向き）を $x$ 成分と $y$ 成分に分解すると、角度 $\\theta$ の位置関係からそれぞれ $mg\\sin\\theta$、$mg\\cos\\theta$ になります。\n3. **立式**: 垂直方向は動かないので $N - mg\\cos\\theta = 0$。斜面方向は運動方程式 $ma = mg\\sin\\theta$ より $a = g\\sin\\theta$ が求まります。',
+      difficulty: userProfile.difficulty,
+      quizzes: [
+        {
+          id: 1,
+          question: '傾角 $\\theta$ のなめらかな斜面上をすべり降りる質量 $m$ の物体が、斜面から受ける垂直抗力の大きさ $N$ はどれか。ただし、重力加速度の大きさを $g$ とする。',
+          options: [
+            '$mg\\cos\\theta$',
+            '$mg\\sin\\theta$',
+            '$mg\\tan\\theta$',
+            '$\\frac{mg}{\\cos\\theta}$'
+          ],
+          verification: '斜面に垂直な方向には加速度が生じないため力のつり合いが成立する。重力 mg の斜面に垂直な成分は mg cosθ であり、単位は [N] で一致。',
+          correctIndex: 0,
+          explanation: '斜面に垂直な方向には物体は動かないため、垂直抗力 $N$ と重力の垂直成分 $mg\\cos\\theta$ がつり合います。よって $N = mg\\cos\\theta$ です。'
+        },
+        {
+          id: 2,
+          question: '同じ斜面上を質量 $2m$ の物体がすべり降りるとき、その加速度の大きさは質量 $m$ の場合と比べてどうなるか。',
+          options: [
+            '変わらず $g\\sin\\theta$ である',
+            '2倍の $2g\\sin\\theta$ になる',
+            '半分の $\\frac{1}{2}g\\sin\\theta$ になる',
+            '4倍の $4g\\sin\\theta$ になる'
+          ],
+          verification: '運動方程式 (2m)a = (2m)g sinθ より両辺の 2m が約分され、a = g sinθ となる。',
+          correctIndex: 0,
+          explanation: '運動方程式は $(2m)a = (2m)g\\sin\\theta$ となり、両辺の質量 $2m$ が約分されるため、加速度は質量によらず $a = g\\sin\\theta$ のまま変わりません。'
+        }
+      ]
+    });
+
+    const initialChats = [{
+      role: 'model',
+      text: `サンプルノート「${sampleData.title}」を読み込んだよ！要点・解説や理解度診断テストを試してみてね。`
+    }];
+    const newId = `study_${Date.now()}`;
+    const newEntry = {
+      id: newId,
+      updatedAt: new Date().toISOString(),
+      analysisResult: sampleData,
+      userAnswers: {},
+      surveyAnswers: {},
+      chatHistory: initialChats,
+      masteryScore: 0,
+      hasQuizProgress: false
+    };
+
+    setStudyHistory((prev) => [newEntry, ...prev].slice(0, MAX_HISTORY_ITEMS));
+    setCurrentStudyId(newId);
+    setAnalysisResult(sampleData);
     setUserAnswers({});
     setSurveyAnswers({});
     setQuizVerifyResults({});
-    setVerifyingQuizIndex(null);
+    setChatHistory(initialChats);
     setActiveTab('analysis');
-    setChatHistory([]);
+  };
 
-    const activeDiff = DIFFICULTY_LEVELS[userProfile.difficulty] || DIFFICULTY_LEVELS.standard;
-    const goalContext = userProfile.studyGoal.trim()
-      ? `\n※学習者の目標・メモ: 「${userProfile.studyGoal.trim()}」も意識して問題レベルを調整してください。`
-      : '';
+  // ノート画像のAI解析を実行
+  const analyzeImage = async () => {
+    if (!imageData) return;
 
-    const systemInstruction = `あなたは「物理が苦手な生徒も絶対に落ちこぼれさせない、物理専門の専属AIチューター」です。
-画像から物理の板書ノート・プリント・問題図を解析し、以下のキーを持つJSON形式で必ず出力してください:
-{
-  "field": "物理の5大分野から最も近いものを1つ選択（力学 / 熱力学 / 波動 / 電磁気 / 原子 / 物理基礎総合）",
-  "title": "物理の単元名やテーマ（例：斜方投射と力学的エネルギー保存、コンデンサーの接続と静電エネルギー）",
-  "summary": [
-    "この単元で最も重要な物理法則・現象のポイント1",
-    "立式するときの鉄則（正の向きの決め方・保存則が使える条件など）2",
-    "テストでひっかかりやすい注意点3"
-  ],
-  "keySymbols": [
-    {
-      "symbol": "$v_0$",
-      "meaning": "初速度の大きさ（物体が動き出した瞬間の速さ）",
-      "unit": "$\\\\mathrm{m/s}$"
-    }
-  ],
-  "explanation": "ノートの内容について、①どんな物理現象が起きているかのイメージ、②なぜその公式・法則を使うのかの根拠、③式変形の意味を、物理が苦手な中高生にもスッと腑に落ちるように優しく噛み砕いて解説",
-  "quizzes": [
-    {
-      "question": "確認用4択問題1（指定難易度に合わせた物理問題）",
-      "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-      "verification": "【自己検算ステップ】①使う物理法則と立式 → ②途中の文字式・数値計算 → ③単位（次元）と符号の検算 → ④正解となる選択肢の文字列とインデックス(0〜3)の照合確認",
-      "correctIndex": 0,
-      "explanation": "なぜその選択肢が正解なのか（立式の根拠・途中計算・単位や符号の考え方）と、他の選択肢が間違いである理由の丁寧な解説"
-    },
-    {
-      "question": "確認用4択問題2（指定難易度に合わせた別角度の問題）",
-      "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-      "verification": "【自己検算ステップ】①立式 → ②途中計算 → ③単位・符号チェック → ④正解インデックス照合",
-      "correctIndex": 1,
-      "explanation": "丁寧な解説"
-    },
-    {
-      "question": "確認用4択問題3（指定難易度の中でも特に本質理解が深まる物理の良問）",
-      "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-      "verification": "【自己検算ステップ】①立式 → ②途中計算 → ③単位・符号チェック → ④正解インデックス照合",
-      "correctIndex": 2,
-      "explanation": "丁寧な解説"
-    }
-  ]
-}
-${activeDiff.promptRule}${goalContext}
-※【最重要・計算ミス防止ルール】必ず各問題で 'correctIndex' を出力する「前」に、'verification' フィールド内で実際にゼロから立式・計算・単位（次元）チェックを行い、算出した答えが 'options[correctIndex]' と完全に一致していることを検算してから番号を確定させてください。
-※keySymbolsには、その板書や公式に登場する重要な文字記号（$F, m, a, v, T, Q, V, I, R, \\lambda, f$ など）を3〜6個抽出して意味と単位をまとめてください。
-※correctIndexは0〜3の整数にしてください。
-※問題文・選択肢（options）・解説・要点・記号のすべてにおいて、数式や物理量・分数・添字・単位・ギリシャ文字を書く場合は必ず $...$ のLaTeX形式で囲み（例: $F = ma$, $\\frac{1}{2}mv^2$）、JSON文字列内ではバックスラッシュを必ず二重（例: \\\\frac{3}{2}）にエスケープしてください。`;
-    const prompt = `この物理の板書・ノート画像を解析し、分野判定・要点・登場する物理量と単位の整理・現象のやさしい解説・【${activeDiff.label}】レベルの物理確認テスト3問を作成してください。`;
-
+    setIsAnalyzing(true);
     try {
       const cleanKey = sanitizeAndValidateApiKey(apiKey);
+      const goalNote = userProfile.studyGoal
+        ? `生徒の学習目標は「${userProfile.studyGoal}」です。`
+        : '';
+
+      const systemInstruction = `あなたは高校物理・大学受験物理の専門AI家庭教師「物理わかるくん」です。
+生徒が撮影した物理のノートやプリントの画像を読み取り、物理法則・公式・文字の定義・符号の向きを正確に整理して解説してください。
+${currentDifficultyInfo.promptRule}
+${goalNote}
+
+【厳守ルール】
+1. 数式や物理記号は必ず半角の $...$ （インライン）または $$...$$ （ディスプレイ）で囲んだLaTeX形式で記述すること（例: $F = ma$, $\\frac{1}{2}mv^2$, $\\Delta U = Q - W$）。
+2. ハルシネーション（計算ミスや正解番号ズレ）を防ぐため、各クイズ問題では必ず 'correctIndex' を決める前に、'verification' フィールドで「①使う物理法則と立式 → ②途中計算 → ③単位(次元)と符号の検算 → ④options[correctIndex]の文字列と一致確認」を書き出してから、その正解のインデックス(0〜3)を 'correctIndex' に指定すること。
+3. 出力は必ず以下のJSONスキーマのみを返し、余計な前置きやマークダウン外の解説文は書かないこと。
+
+{
+  "title": "単元やテーマの簡潔なタイトル",
+  "field": "分野名（例: 力学、熱力学、波動、電磁気、原子）",
+  "summary": ["要点1（数式は$...$）", "要点2", "要点3"],
+  "keySymbols": [
+    { "symbol": "$v$", "meaning": "速度", "unit": "$\\mathrm{m/s}$" }
+  ],
+  "explanation": "初学者にも腑に落ちるステップバイステップの詳しい物理解説（座標軸のとり方、力の図示、立式の理由など）",
+  "quizzes": [
+    {
+      "id": 1,
+      "question": "問題文",
+      "options": ["選択肢0", "選択肢1", "選択肢2", "選択肢3"],
+      "verification": "①立式 → ②途中計算 → ③単位・符号チェック → ④正解選択肢の確認",
+      "correctIndex": 0,
+      "explanation": "なぜその選択肢が正解で、他の選択肢が間違いなのかの詳しい解説"
+    }
+  ]
+}`;
+
       const payload = {
-        contents: [{
-          role: "user",
-          parts: [{ text: prompt }, { inlineData: { mimeType: base64.mimeType, data: base64.data } }]
-        }],
-        systemInstruction: { parts: [{ text: systemInstruction }] },
+        systemInstruction: {
+          parts: [{ text: systemInstruction }]
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'この物理ノート・プリントの画像を解析し、要点整理・登場する文字一覧・詳しい解説・確認用の4択問題（3問）をJSON形式で作成してください。'
+              },
+              {
+                inlineData: {
+                  mimeType: imageData.mimeType,
+                  data: imageData.data
+                }
+              }
+            ]
+          }
+        ],
         generationConfig: {
-          responseMimeType: "application/json",
+          temperature: 0.2,
+          responseMimeType: 'application/json'
         }
       };
-      const result = await callGeminiGenerateContent(cleanKey, geminiModel, payload);
-      const parsedJson = extractAndParseJson(result.candidates[0].content.parts[0].text);
 
-      const normalized = normalizeAnalysisData({ ...parsedJson, difficulty: activeDiff.id });
-      const initialChats = [{ role: 'model', text: `物理ノートの解析が終わったよ！（分野：**${normalized.field}**）\n登場する文字記号の意味も整理しておいたし、【${activeDiff.label}】レベルの物理テストを3問作ったから「理解度診断」タブで挑戦してみてね！` }];
+      const data = await callGeminiGenerateContent(cleanKey, geminiModel, payload);
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parsed = extractAndParseJson(rawText);
+      const normalized = normalizeAnalysisData({
+        ...parsed,
+        difficulty: userProfile.difficulty
+      });
+
+      const initialChats = [
+        {
+          role: 'model',
+          text: `「${normalized.title}」（${normalized.field}）のノートを解析したよ！わからない式変形や「なぜこの向きが正なの？」など、なんでも聞いてね。`
+        }
+      ];
+
       const newId = `study_${Date.now()}`;
       const newEntry = {
         id: newId,
@@ -1133,29 +1190,29 @@ ${activeDiff.promptRule}${goalContext}
       setStudyHistory((prev) => [newEntry, ...prev].slice(0, MAX_HISTORY_ITEMS));
       setCurrentStudyId(newId);
       setAnalysisResult(normalized);
+      setUserAnswers({});
+      setSurveyAnswers({});
+      setQuizVerifyResults({});
       setChatHistory(initialChats);
+      setActiveTab('analysis');
     } catch (err) {
-      console.error(err);
-      setAnalysisResult({
-        title: "解析エラー",
-        field: "エラー",
-        summary: ["通信またはサーバー設定エラーが発生しました。"],
-        keySymbols: [],
-        explanation: `サーバー通信または利用制限・モデル設定のエラーが発生しました。少し時間をおいて再度お試しください。\n\n【詳細】\n${err.message}`,
-        quizzes: []
-      });
+      alert(`解析中にエラーが発生しました。\n\n【詳細】\n${err.message}`);
     } finally {
       setIsAnalyzing(false);
     }
   };
 
-  // 4択クイズ回答時のハンドラ（初回回答時はユーザーデータの累計成績にも加算）
-  const handleSelectQuizAnswer = (qIdx, optionIdx) => {
-    const isFirstAnswer = userAnswers[qIdx] === undefined;
-    setUserAnswers(prev => ({ ...prev, [qIdx]: optionIdx }));
-    if (isFirstAnswer && quizzes[qIdx]) {
-      const isCorrect = optionIdx === quizzes[qIdx].correctIndex;
-      setUserProfile(prev => ({
+  // クイズ選択肢を選んだときの処理
+  const handleSelectQuizOption = (quizIdx, optionIdx) => {
+    const isFirstAttempt = userAnswers[quizIdx] === undefined;
+    setUserAnswers((prev) => ({
+      ...prev,
+      [quizIdx]: optionIdx
+    }));
+
+    if (isFirstAttempt && analysisResult?.quizzes?.[quizIdx]) {
+      const isCorrect = optionIdx === analysisResult.quizzes[quizIdx].correctIndex;
+      setUserProfile((prev) => ({
         ...prev,
         totalAnswered: prev.totalAnswered + 1,
         totalCorrect: prev.totalCorrect + (isCorrect ? 1 : 0)
@@ -1163,260 +1220,259 @@ ${activeDiff.promptRule}${goalContext}
     }
   };
 
-  // 類題を新しく3問作り直す（難易度指定にも対応）
-  const handleRegenerateQuizzes = async (overrideDifficulty = null) => {
-    if (!analysisResult || isGeneratingMoreQuizzes) return;
-    const targetDiffId = typeof overrideDifficulty === 'string' && DIFFICULTY_LEVELS[overrideDifficulty]
-      ? overrideDifficulty
-      : userProfile.difficulty;
-    const targetDiff = DIFFICULTY_LEVELS[targetDiffId] || DIFFICULTY_LEVELS.standard;
+  // AI再検算チェック＆自動修正ボタンのハンドラー
+  const handleVerifyQuiz = async (quizIdx) => {
+    const targetQuiz = analysisResult?.quizzes?.[quizIdx];
+    if (!targetQuiz || verifyingQuizIndex !== null) return;
 
-    if (targetDiff.id !== userProfile.difficulty) {
-      setUserProfile(prev => ({ ...prev, difficulty: targetDiff.id }));
+    setVerifyingQuizIndex(quizIdx);
+    try {
+      const cleanKey = sanitizeAndValidateApiKey(apiKey);
+      const prompt = `あなたは厳格な物理の検算官です。以下の4択問題について、まず提示されている「現在の正解設定」を鵜呑みにせず、ゼロから自分で立式・途中計算・単位（次元）チェックを行ってください。
+その後、現在の正解設定と解説が物理的・数学的に100%正しいか判定してください。もし計算ミス、符号ミス、選択肢と正解番号のズレ、あるいは選択肢の中に正解がない不備があれば、修正版の選択肢・正解番号・解説を出力してください。
+
+【問題文】
+${targetQuiz.question}
+
+【現在の選択肢】
+0: ${targetQuiz.options[0]}
+1: ${targetQuiz.options[1]}
+2: ${targetQuiz.options[2]}
+3: ${targetQuiz.options[3]}
+
+【現在の正解番号】
+${targetQuiz.correctIndex} (${targetQuiz.options[targetQuiz.correctIndex] || '不明'})
+
+【現在の解説】
+${targetQuiz.explanation}
+
+必ず以下のJSONのみを出力してください（数式は半角$...$で囲むこと）：
+{
+  "isValid": true または false,
+  "reason": "検算結果の簡潔な説明（どこをどう検算したか）",
+  "fixedQuestion": "修正が必要な場合の問題文（不要なら元の問題文）",
+  "fixedOptions": ["選択肢0", "選択肢1", "選択肢2", "選択肢3"],
+  "fixedCorrectIndex": 0,
+  "fixedExplanation": "検算済みの正確な解説"
+}`;
+
+      const payload = {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json'
+        }
+      };
+
+      const data = await callGeminiGenerateContent(cleanKey, geminiModel, payload);
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parsed = extractAndParseJson(rawText);
+
+      const isValid = Boolean(parsed.isValid);
+      setQuizVerifyResults((prev) => ({
+        ...prev,
+        [quizIdx]: {
+          isValid,
+          reason: parsed.reason || (isValid ? '立式・計算・単位すべて一致しました。' : '誤りを検出したため自動修正しました。')
+        }
+      }));
+
+      if (!isValid && Array.isArray(parsed.fixedOptions) && parsed.fixedOptions.length >= 2) {
+        setAnalysisResult((prev) => {
+          if (!prev) return prev;
+          const nextQuizzes = [...prev.quizzes];
+          nextQuizzes[quizIdx] = {
+            ...nextQuizzes[quizIdx],
+            question: parsed.fixedQuestion || nextQuizzes[quizIdx].question,
+            options: parsed.fixedOptions,
+            correctIndex: typeof parsed.fixedCorrectIndex === 'number' ? parsed.fixedCorrectIndex : nextQuizzes[quizIdx].correctIndex,
+            explanation: parsed.fixedExplanation || nextQuizzes[quizIdx].explanation
+          };
+          return { ...prev, quizzes: nextQuizzes };
+        });
+      }
+    } catch (err) {
+      alert(`再検算中にエラーが発生しました: ${err.message}`);
+    } finally {
+      setVerifyingQuizIndex(null);
     }
+  };
+
+  // 類題の追加生成または難易度アップ挑戦
+  const handleGenerateMoreQuizzes = async (targetDifficultyId = userProfile.difficulty, replaceExisting = false) => {
+    if (!analysisResult || isGeneratingMoreQuizzes) return;
 
     setIsGeneratingMoreQuizzes(true);
     try {
       const cleanKey = sanitizeAndValidateApiKey(apiKey);
-      const goalContext = userProfile.studyGoal.trim()
-        ? `\n※学習者の目標・メモ: 「${userProfile.studyGoal.trim()}」`
-        : '';
-      const prompt = `高校物理の単元「${analysisResult.title}」（分野：${analysisResult.field || '高校物理'}）および以下の解説内容に基づき、先ほどとは切り口を変えた新しい物理の4択確認問題を3問作成してください。\n\n${targetDiff.promptRule}${goalContext}\n\n【解説内容】\n${analysisResult.explanation}\n\n以下のJSON形式のみで出力してください:\n{"quizzes":[{"question":"...","options":["A","B","C","D"],"verification":"【自己検算】①立式 → ②途中計算 → ③単位・符号チェック → ④正解番号照合","correctIndex":0,"explanation":"..."}]}\n※必ず各問題で correctIndex を決める「前」に verification 欄でゼロから計算・検算を行い、算出した答えと options[correctIndex] が一致していることを確認してください。\n※物理の問題文・選択肢（options）・解説のすべてで、数式や物理量・分数は必ず $...$ で囲み（例: $\\frac{1}{2}mv^2$）、バックスラッシュは二重（\\\\frac）にエスケープしてください。`;
+      const diffInfo = DIFFICULTY_LEVELS[targetDifficultyId] || currentDifficultyInfo;
 
-      const data = await callGeminiGenerateContent(cleanKey, geminiModel, {
+      if (targetDifficultyId !== userProfile.difficulty) {
+        setUserProfile((prev) => ({ ...prev, difficulty: targetDifficultyId }));
+      }
+
+      const existingQuestions = (analysisResult.quizzes || []).map((q) => q.question).join('\n- ');
+      const prompt = `単元「${analysisResult.title}」（分野: ${analysisResult.field}）について、新しい高校物理の4択演習問題を3問作成してください。
+${diffInfo.promptRule}
+
+【学習要点の参考】
+${(analysisResult.summary || []).join('\n')}
+
+【既存の問題（これらと重複しない別パターンの問題にすること）】
+- ${existingQuestions}
+
+【重要】
+- 数式は必ず半角の $...$ で囲んだLaTeX形式で書くこと。
+- 'correctIndex' を出力する前に必ず 'verification' で立式・途中計算・単位チェック・正解選択肢の確認を行うこと。
+- 以下のJSONのみを出力すること：
+{
+  "quizzes": [
+    {
+      "id": 1,
+      "question": "問題文",
+      "options": ["選択肢0", "選択肢1", "選択肢2", "選択肢3"],
+      "verification": "①立式 → ②途中計算 → ③単位・符号チェック → ④正解確認",
+      "correctIndex": 0,
+      "explanation": "詳しい解説"
+    }
+  ]
+}`;
+
+      const payload = {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: 'application/json' }
-      });
-      const parsed = extractAndParseJson(data.candidates[0].content.parts[0].text);
+        generationConfig: {
+          temperature: 0.3,
+          responseMimeType: 'application/json'
+        }
+      };
 
-      const normalized = normalizeAnalysisData({ ...analysisResult, quizzes: parsed.quizzes, difficulty: targetDiff.id });
-      setAnalysisResult(normalized);
-      setUserAnswers({});
-      setQuizVerifyResults({});
-      setVerifyingQuizIndex(null);
+      const data = await callGeminiGenerateContent(cleanKey, geminiModel, payload);
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parsed = extractAndParseJson(rawText);
+      const normalized = normalizeAnalysisData(parsed);
+
+      if (normalized.quizzes.length > 0) {
+        setAnalysisResult((prev) => {
+          if (!prev) return prev;
+          const combined = replaceExisting
+            ? normalized.quizzes
+            : [...(prev.quizzes || []), ...normalized.quizzes].map((q, idx) => ({ ...q, id: idx + 1 }));
+          return {
+            ...prev,
+            difficulty: targetDifficultyId,
+            quizzes: combined
+          };
+        });
+        if (replaceExisting) {
+          setUserAnswers({});
+          setQuizVerifyResults({});
+        }
+      }
     } catch (err) {
-      setChatHistory(prev => [...prev, { role: 'model', text: `問題の再生成中にエラーが起きました: ${err.message}` }]);
-      setActiveTab('chat');
+      alert(`問題の生成に失敗しました: ${err.message}`);
     } finally {
       setIsGeneratingMoreQuizzes(false);
     }
   };
 
-  // 個別の問題に対する「AI再検算チェック＆自動修正」機能
-  const handleVerifyAndFixQuiz = async (qIdx) => {
-    const targetQuiz = quizzes[qIdx];
-    if (!targetQuiz || verifyingQuizIndex !== null) return;
+  // チャット送信ハンドラー
+  const handleSendMessage = async (presetText = null) => {
+    const textToSend = (presetText !== null ? presetText : currentMessage).trim();
+    if (!textToSend || isChatting) return;
 
-    setVerifyingQuizIndex(qIdx);
+    const updatedHistory = [...chatHistory, { role: 'user', text: textToSend }];
+    setChatHistory(updatedHistory);
+    if (presetText === null) {
+      setCurrentMessage('');
+    }
+    setIsChatting(true);
+
     try {
       const cleanKey = sanitizeAndValidateApiKey(apiKey);
-      const optionLabels = ['A', 'B', 'C', 'D'];
-      const optionsText = (targetQuiz.options || [])
-        .map((opt, i) => `${optionLabels[i] || i} (index=${i}): ${opt}`)
-        .join('\n');
+      const contextSummary = analysisResult
+        ? `現在学習中の単元: ${analysisResult.title}（${analysisResult.field}）\n要点:\n${(analysisResult.summary || []).join('\n')}\n解説:\n${analysisResult.explanation}`
+        : '現在特定のノート画像は選択されていません。高校物理全般の質問に答えてください。';
 
-      const verifyPrompt = `あなたは高校物理の厳密な「問題検算官」です。以下の4択物理問題について、現在設定されている正解と解説に計算ミス・符号ミス・単位ミス・選択肢と正解番号のズレ・問題文の条件不足がないかをゼロから独立して解き直して検証してください。
+      const systemInstruction = `あなたは親しみやすく論理的な高校物理のAI家庭教師「物理わかるくん」です。
+生徒の質問に対して、直感的なイメージと厳密な数式（必ず半角 $...$ または $$...$$ のLaTeX形式）の両面からわかりやすく答えてください。
+${contextSummary}`;
 
-【検証対象の問題（単元: ${analysisResult?.title || '高校物理'}）】
-問題文: ${targetQuiz.question}
-選択肢一覧:
-${optionsText}
-現在設定されている正解: ${optionLabels[targetQuiz.correctIndex] || targetQuiz.correctIndex} (index=${targetQuiz.correctIndex}: ${targetQuiz.options?.[targetQuiz.correctIndex] || ''})
-現在の解説: ${targetQuiz.explanation}
-
-【出力JSON形式（必ずこの形式のみで出力）】
-{
-  "stepByStepCheck": "ゼロから自分で立式・計算・次元解析・符号確認を行った検算プロセス",
-  "isValid": true,
-  "reason": "生徒向けの簡潔で安心感のある検算結果メッセージ（正しい場合はなぜ正しいかの要点、誤りがあった場合はどこにミスがありどう修正したかの説明）",
-  "correctedQuiz": {
-    "question": "修正後の問題文（問題文自体に不備がない場合は元のまま）",
-    "options": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-    "correctIndex": 0,
-    "explanation": "修正後の正確な解説"
-  }
-}
-※現在の正解・選択肢・解説がすべて物理的・数学的に正しければ "isValid": true にしてください。少しでも計算ミス・符号ミス・正解番号の不一致・条件不足がある場合は "isValid": false とし、必ず correctedQuiz に完全に正しい4択問題を入れてください。
-※数式や単位は必ず $...$ で囲み、JSON内のバックスラッシュは二重（\\\\frac 等）にエスケープしてください。`;
-
-      const data = await callGeminiGenerateContent(cleanKey, geminiModel, {
-        contents: [{ role: 'user', parts: [{ text: verifyPrompt }] }],
-        generationConfig: { responseMimeType: 'application/json' }
-      });
-      const parsed = extractAndParseJson(data.candidates[0].content.parts[0].text);
-
-      if (parsed.isValid === false && parsed.correctedQuiz && Array.isArray(parsed.correctedQuiz.options)) {
-        const fixed = {
-          ...targetQuiz,
-          question: parsed.correctedQuiz.question || targetQuiz.question,
-          options: parsed.correctedQuiz.options,
-          correctIndex: typeof parsed.correctedQuiz.correctIndex === 'number' ? parsed.correctedQuiz.correctIndex : targetQuiz.correctIndex,
-          explanation: parsed.correctedQuiz.explanation || targetQuiz.explanation,
-          verification: parsed.stepByStepCheck || targetQuiz.verification
+      const contents = updatedHistory.map((msg, idx) => {
+        const parts = [{ text: msg.text }];
+        if (idx === 0 && msg.role === 'user' && imageData) {
+          parts.push({
+            inlineData: {
+              mimeType: imageData.mimeType,
+              data: imageData.data
+            }
+          });
+        }
+        return {
+          role: msg.role === 'user' ? 'user' : 'model',
+          parts
         };
-
-        setAnalysisResult((prev) => {
-          if (!prev || !Array.isArray(prev.quizzes)) return prev;
-          const nextQuizzes = prev.quizzes.map((item, idx) => (idx === qIdx ? fixed : item));
-          return { ...prev, quizzes: nextQuizzes };
-        });
-
-        // 誤りが見つかり自動修正された場合は、その問題の解答選択をリセットして解き直せるようにする
-        setUserAnswers((prev) => {
-          const next = { ...prev };
-          delete next[qIdx];
-          return next;
-        });
-
-        setQuizVerifyResults((prev) => ({
-          ...prev,
-          [qIdx]: {
-            isValid: false,
-            reason: parsed.reason || '計算や選択肢の整合性に誤りが見つかったため、正しい問題・正解に自動修正しました。'
-          }
-        }));
-      } else {
-        setQuizVerifyResults((prev) => ({
-          ...prev,
-          [qIdx]: {
-            isValid: true,
-            reason: parsed.reason || '立式・符号・単位および正解番号のすべてに誤りがないことを確認しました！'
-          }
-        }));
-      }
-    } catch (err) {
-      setQuizVerifyResults((prev) => ({
-        ...prev,
-        [qIdx]: {
-          isValid: null,
-          reason: `再検算中に通信エラーが発生しました: ${err.message}`
-        }
-      }));
-    } finally {
-      setVerifyingQuizIndex(null);
-    }
-  };
-
-  // モバイルSafari等でも即座にクリップボードコピーできるよう、短縮共有URLを事前生成して保持
-  useEffect(() => {
-    if (!analysisResult || !Array.isArray(analysisResult.quizzes) || analysisResult.quizzes.length === 0) {
-      setGeneratedShareUrl('');
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const url = await encodeShareUrl({
-          title: analysisResult.title,
-          quizzes: analysisResult.quizzes,
-          difficulty: analysisResult.difficulty || userProfile.difficulty,
-          creatorScore: hasQuizProgress ? masteryScore : null
-        });
-        if (!cancelled) {
-          setGeneratedShareUrl(url);
-        }
-      } catch (e) {
-        console.error('共有リンク生成エラー:', e);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [analysisResult, userProfile.difficulty, hasQuizProgress, masteryScore]);
-
-  // LINE・チャット共有用のクイズテキスト生成
-  const buildShareText = () => {
-    if (!analysisResult) return '';
-    const labels = ['A', 'B', 'C', 'D'];
-    const quizDiff = DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo;
-    let text = `⚛️【物理わかるくん クイズ共有】${analysisResult.title}\n`;
-    text += `📘 分野: ${analysisResult.field || '高校物理'} / 難易度: ${quizDiff.label}\n`;
-    if (hasQuizProgress) {
-      text += `🏆 作成者の理解度スコア: ${masteryScore}点（正答率 ${accuracyRate}%）\n`;
-    }
-    if (generatedShareUrl) {
-      text += `\n👇 アプリで直接解く（タップで開く）\n${generatedShareUrl}\n`;
-    }
-    text += `\n全${quizzes.length}問にチャレンジしてみよう！\n\n`;
-
-    quizzes.forEach((q, idx) => {
-      text += `Q${idx + 1}. ${q.question}\n`;
-      (q.options || []).forEach((opt, oIdx) => {
-        text += `  ${labels[oIdx] || oIdx + 1}: ${opt}\n`;
       });
-      text += '\n';
-    });
 
-    text += '--- 正解（スクロールして確認） ---\n↓\n↓\n';
-    quizzes.forEach((q, idx) => {
-      const ansLabel = labels[q.correctIndex] || q.correctIndex + 1;
-      text += `Q${idx + 1}の正解：${ansLabel}（${q.options?.[q.correctIndex] || ''}）\n`;
-    });
+      const payload = {
+        systemInstruction: {
+          parts: [{ text: systemInstruction }]
+        },
+        contents,
+        generationConfig: {
+          temperature: 0.4
+        }
+      };
 
-    return text;
-  };
+      const data = await callGeminiGenerateContent(cleanKey, geminiModel, payload);
+      const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'すみません、うまく回答を生成できませんでした。もう一度聞いてみてください。';
 
-  // 共有URL・共有テキストのクリップボードコピー
-  const handleCopyShare = async (type) => {
-    if (!analysisResult) return;
-    try {
-      let textToCopy = '';
-      if (type === 'url') {
-        textToCopy =
-          generatedShareUrl ||
-          (await encodeShareUrl({
-            title: analysisResult.title,
-            quizzes: analysisResult.quizzes,
-            difficulty: analysisResult.difficulty || userProfile.difficulty,
-            creatorScore: hasQuizProgress ? masteryScore : null
-          }));
-      } else {
-        textToCopy = buildShareText();
-      }
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(textToCopy);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = textToCopy;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
-      setCopiedType(type);
-      setTimeout(() => setCopiedType(null), 2500);
+      setChatHistory((prev) => [...prev, { role: 'model', text: replyText }]);
     } catch (err) {
-      console.error('コピー失敗:', err);
+      setChatHistory((prev) => [
+        ...prev,
+        { role: 'model', text: `通信エラーが発生しました：${err.message}` }
+      ]);
+    } finally {
+      setIsChatting(false);
     }
   };
 
-  // 共有コード・共有リンクからの問題インポート処理
-  const handleImportSharedQuiz = async (e) => {
-    if (e) e.preventDefault();
+  // 共有モーダルを開く
+  const handleOpenShareModal = async (mode = 'question') => {
+    if (!analysisResult) return;
+    setSharePreviewMode(mode);
+    setCopiedType(null);
+    try {
+      const url = await encodeShareUrl({
+        title: analysisResult.title,
+        difficulty: analysisResult.difficulty || userProfile.difficulty,
+        creatorScore: mode === 'result' ? masteryScore : null,
+        quizzes: analysisResult.quizzes || []
+      });
+      setGeneratedShareUrl(url);
+      setIsShareModalOpen(true);
+    } catch (err) {
+      alert(`共有リンクの生成に失敗しました: ${err.message}`);
+    }
+  };
+
+  // 共有コード・URLからの問題インポート
+  const handleImportShare = async () => {
     setImportError('');
     try {
       const decoded = await decodeSharePayload(importCodeInput);
-      if (!decoded || !Array.isArray(decoded.quizzes) || decoded.quizzes.length === 0) {
-        throw new Error('有効な問題データが見つかりませんでした。');
-      }
       const normalized = normalizeAnalysisData(decoded);
+      if (!normalized.quizzes || normalized.quizzes.length === 0) {
+        throw new Error('問題データが見つかりませんでした。');
+      }
       const restoredResult = {
         ...normalized,
         sharedFromScore: decoded.creatorScore ?? null
       };
-      const initialChats = [
-        {
-          role: 'model',
-          text: `共有された物理問題「${normalized.title}」を読み込んだよ！${
-            decoded.creatorScore !== null && decoded.creatorScore !== undefined
-              ? `（共有してくれた人の理解度スコアは ${decoded.creatorScore}点 だったみたい！）`
-              : ''
-          }さっそくテストに挑戦して理解度スコアを測ってみよう！`
-        }
-      ];
+      const initialChats = [{
+        role: 'model',
+        text: `共有された問題セット「${normalized.title}」を読み込んだよ！さっそく演習に挑戦しよう！`
+      }];
       const newId = `study_${Date.now()}`;
       const newEntry = {
         id: newId,
@@ -1434,1596 +1490,984 @@ ${optionsText}
       setAnalysisResult(restoredResult);
       setUserAnswers({});
       setSurveyAnswers({});
+      setQuizVerifyResults({});
+      setChatHistory(initialChats);
       setImportCodeInput('');
       setIsImportModalOpen(false);
-      setChatHistory(initialChats);
       setActiveTab('quiz');
     } catch (err) {
-      setImportError(err.message || '共有コードの読み取りに失敗しました。形式を確認してください。');
+      setImportError(err.message || '共有コードの読み込みに失敗しました。');
     }
   };
 
-  // 理解度診断結果をもとにチューターへ弱点相談を送る
-  const handleAskTutorWithDiagnosis = () => {
-    const wrongQuestions = quizzes
-      .map((q, idx) => (userAnswers[idx] !== undefined && userAnswers[idx] !== q.correctIndex ? `・第${idx + 1}問: ${q.question}` : null))
-      .filter(Boolean);
-
-    const lowSurveyLabels = SURVEY_ITEMS
-      .filter(item => surveyAnswers[item.id] !== undefined && surveyAnswers[item.id] < 70)
-      .map(item => `・${item.question}`);
-
-    let consultMsg = `今の理解度スコアは ${masteryScore}点（正答率 ${accuracyRate}% / 納得度 ${surveyRate}%）でした！\n`;
-    if (wrongQuestions.length > 0) {
-      consultMsg += `\n【間違えた問題】\n${wrongQuestions.join('\n')}\n`;
-    }
-    if (lowSurveyLabels.length > 0) {
-      consultMsg += `\n【まだ不安な点】\n${lowSurveyLabels.join('\n')}\n`;
-    }
-    consultMsg += `\nこの結果をもとに、どこから復習すればいいか優しく教えてください！`;
-
-    setCurrentMessage(consultMsg);
-    setActiveTab('chat');
+  // 履歴から過去のノートを復元
+  const handleSelectHistory = (item) => {
+    setCurrentStudyId(item.id);
+    setAnalysisResult(item.analysisResult);
+    setUserAnswers(item.userAnswers || {});
+    setSurveyAnswers(item.surveyAnswers || {});
+    setChatHistory(item.chatHistory || []);
+    setQuizVerifyResults({});
+    setActiveTab('analysis');
   };
 
-  const handleSendMessage = async (e, overrideText = null) => {
-    if (e) e.preventDefault();
-    const messageToSend = (overrideText !== null ? overrideText : currentMessage).trim();
-    if (!messageToSend || isChatting) return;
-
-    const newUserMsg = { role: 'user', text: messageToSend };
-    const updatedHistory = [...chatHistory, newUserMsg];
-    setChatHistory(updatedHistory);
-    if (overrideText === null) {
-      setCurrentMessage('');
+  // 履歴アイテムの削除
+  const handleDeleteHistory = (id) => {
+    setStudyHistory((prev) => prev.filter((item) => item.id !== id));
+    if (currentStudyId === id) {
+      setCurrentStudyId(null);
+      setAnalysisResult(null);
+      setUserAnswers({});
+      setSurveyAnswers({});
+      setChatHistory([]);
     }
-    setIsChatting(true);
+    setConfirmDeleteId(null);
+  };
 
-    const activeDiff = DIFFICULTY_LEVELS[userProfile.difficulty] || DIFFICULTY_LEVELS.standard;
-    const contextSummary = analysisResult
-      ? `\n\n【現在学習中の物理ノート情報】\n・分野: ${analysisResult.field || '高校物理'}\n・単元名: ${analysisResult.title}\n・要点: ${(analysisResult.summary || []).join(' / ')}\n・解説概要: ${analysisResult.explanation}`
-      : '';
-    const goalNote = userProfile.studyGoal.trim()
-      ? `\n・学習者の目標: ${userProfile.studyGoal.trim()}`
-      : '';
-
-    const systemInstruction = `あなたは「絶対に生徒を見捨てない、物理専門の専属AIチューター」です。
-生徒が物理の概念や数式に何度つまずいても決して否定せず、納得できるまで根気強く伴走してください。
-【物理指導の5つの鉄則】
-1. いきなり数式だけを並べるのではなく、まず「目の前でどんな物理現象が起きているか」を日常の身近な例（電車・ボール・水道のホース・坂道など）にたとえてイメージさせてください。
-2. 登場する文字記号（$v, a, F, T, Q, V, I, R, \\lambda$ など）の意味と単位を毎回わかりやすく補ってください。
-3. 「なぜこの公式（運動方程式・保存則など）を選ぶのか？」「正の向きや符号はどう決めるか？」という思考の手順を明確に示してください。
-4. 必要に応じて、極端な場合（質量を0にしたら？角度を90°にしたら？など）の直感的な確かめ方も教えてあげてください。
-5. 数式や物理量・分数・添字・単位を書く場合は、必ず $...$ または $$...$$ のLaTeX形式で記述してください。
-・現在の希望難易度レベル: ${activeDiff.label}${goalNote}${contextSummary}`;
-
+  // クリップボードコピーヘルパー
+  const copyToClipboard = async (text, type) => {
     try {
-      const cleanKey = sanitizeAndValidateApiKey(apiKey);
-      // Gemini APIは最初のターンが必ず 'user' である必要があるため、先頭の 'model' 挨拶を除外
-      const firstUserIdx = updatedHistory.findIndex((m) => m.role === 'user');
-      const validTurns = firstUserIdx >= 0 ? updatedHistory.slice(firstUserIdx) : [newUserMsg];
-
-      const contents = validTurns.map((msg, idx) => {
-        const parts = [{ text: msg.text }];
-        if (idx === 0 && msg.role === 'user' && imageData) {
-          parts.push({
-            inlineData: {
-              mimeType: imageData.mimeType,
-              data: imageData.data,
-            },
-          });
-        }
-        return {
-          role: msg.role === 'model' ? 'model' : 'user',
-          parts,
-        };
-      });
-
-      const result = await callGeminiGenerateContent(cleanKey, geminiModel, {
-        contents,
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-      });
-      const replyText = result.candidates?.[0]?.content?.parts?.[0]?.text || '回答を取得できませんでした。';
-
-      setChatHistory((prev) => [...prev, { role: 'model', text: replyText }]);
-    } catch (err) {
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          role: 'model',
-          text: `ごめんね、通信中にエラーが発生しちゃったみたい。\n\n【詳細】\n${err.message}`,
-        },
-      ]);
-    } finally {
-      setIsChatting(false);
+      await navigator.clipboard.writeText(text);
+      setCopiedType(type);
+      setTimeout(() => setCopiedType(null), 2000);
+    } catch {
+      alert('コピーに失敗しました。手動で選択してコピーしてください。');
     }
   };
 
-  // APIキー設定＆ユーザー学習プロフィールフォームの共通コンポーネント（PC左ペインとスマホ設定モーダルで共用）
-  const renderApiSettingsContent = () => {
-    const lifetimeRate = userProfile.totalAnswered > 0
-      ? Math.round((userProfile.totalCorrect / userProfile.totalAnswered) * 100)
-      : null;
+  // スマホ用APIキー自動登録リンクのコピー
+  const handleCopyAutoKeyLink = async () => {
+    if (!apiKey.trim()) return;
+    try {
+      const url = `${window.location.origin}${window.location.pathname}?k=${encodeURIComponent(apiKey.trim())}`;
+      await navigator.clipboard.writeText(url);
+      setCopiedKeyLink(true);
+      setTimeout(() => setCopiedKeyLink(false), 2500);
+    } catch {
+      alert('リンクのコピーに失敗しました。');
+    }
+  };
 
-    const themeOptions = [
-      { id: 'light', label: 'ライト', icon: Sun },
-      { id: 'dark', label: 'ダーク', icon: Moon },
-      { id: 'system', label: '端末設定', icon: Monitor }
-    ];
+  const physicsSymbols = [
+    { label: '→', insert: '\\vec{}' },
+    { label: 'Δ', insert: '\\Delta ' },
+    { label: 'θ', insert: '\\theta ' },
+    { label: 'ω', insert: '\\omega ' },
+    { label: 'λ', insert: '\\lambda ' },
+    { label: 'μ', insert: '\\mu ' },
+    { label: 'ρ', insert: '\\rho ' },
+    { label: 'π', insert: '\\pi ' },
+    { label: '√', insert: '\\sqrt{}' },
+    { label: '²', insert: '^2' },
+    { label: '分数', insert: '\\frac{}{}' }
+  ];
 
-    return (
-      <div className="space-y-4">
-        {/* 外観テーマ設定（白メイン / 黒メイン / 端末に合わせる） */}
-        <div className={`p-3.5 rounded-2xl border space-y-2.5 ${
-          isDark ? 'bg-slate-800/80 border-slate-700' : 'bg-gray-100/80 border-gray-200'
-        }`}>
-          <div className="flex items-center justify-between">
-            <span className={`text-xs font-extrabold flex items-center gap-1.5 ${isDark ? 'text-slate-100' : 'text-gray-800'}`}>
-              {isDark ? <Moon className="w-3.5 h-3.5 text-amber-400" /> : <Sun className="w-3.5 h-3.5 text-amber-500" />}
-              外観テーマ
-            </span>
-            <span className={`text-[11px] font-medium ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>
-              {isDark ? '黒メイン表示中' : '白メイン表示中'}
-            </span>
-          </div>
-          <div className={`grid grid-cols-3 gap-1.5 p-1 rounded-xl ${isDark ? 'bg-slate-900' : 'bg-gray-200/80'}`}>
-            {themeOptions.map((opt) => {
-              const IconComp = opt.icon;
-              const isSelected = themeMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setThemeMode(opt.id)}
-                  className={`py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                    isSelected
-                      ? isDark
-                        ? 'bg-slate-700 text-white shadow-xs'
-                        : 'bg-white text-gray-900 shadow-xs'
-                      : isDark
-                        ? 'text-slate-400 hover:text-slate-200'
-                        : 'text-gray-600 hover:text-gray-900'
-                  }`}
-                >
-                  <IconComp className="w-3.5 h-3.5" />
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+  const appFontStyle = {
+    fontFamily: "'コーポレート・ロゴ', 'Corporate Logo', 'Corporate Logo ver2', 'Corporate Logo ver3', 'M PLUS 1p', 'Zen Kaku Gothic New', sans-serif"
+  };
 
-        {/* ユーザー学習プロフィール（問題難易度・目標・累計実績） */}
-        <div className={`p-3.5 rounded-2xl border space-y-3 ${
-          isDark ? 'bg-emerald-950/35 border-emerald-800/70' : 'bg-emerald-50/70 border-emerald-200/80'
-        }`}>
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
-              <Target className={`w-4 h-4 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
-              <span className={`text-xs font-extrabold ${isDark ? 'text-emerald-200' : 'text-emerald-950'}`}>マイ学習設定（端末に自動保存）</span>
+  return (
+    <div
+      style={appFontStyle}
+      className={`min-h-screen transition-colors duration-200 ${
+        isDark ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'
+      }`}
+    >
+      {/* ヘッダー */}
+      <header
+        className={`sticky top-0 z-30 border-b backdrop-blur-md ${
+          isDark ? 'bg-slate-900/90 border-slate-800' : 'bg-white/90 border-slate-200'
+        }`}
+      >
+        <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-500 flex items-center justify-center text-white shadow-sm">
+              <Atom className="w-5 h-5" />
             </div>
-            {userProfile.totalAnswered > 0 && (
-              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${
-                isDark ? 'text-emerald-300 bg-slate-900 border-emerald-800' : 'text-emerald-800 bg-white border-emerald-200'
-              }`}>
-                累計 {userProfile.totalAnswered}問解答 / 正答率 {lifetimeRate}%
-              </span>
-            )}
-          </div>
-
-          <div>
-            <label className={`block text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>希望する問題の難易度</label>
-            <div className="grid grid-cols-2 gap-1.5">
-              {Object.values(DIFFICULTY_LEVELS).map((level) => {
-                const isSelected = userProfile.difficulty === level.id;
-                return (
-                  <button
-                    key={level.id}
-                    type="button"
-                    onClick={() => setUserProfile(prev => ({ ...prev, difficulty: level.id }))}
-                    className={`p-2 rounded-xl border text-left transition-all ${
-                      isSelected
-                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                        : isDark
-                          ? 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
-                          : 'bg-white text-gray-700 border-gray-200 hover:bg-emerald-50'
-                    }`}
-                  >
-                    <div className="text-xs font-extrabold">{level.label}</div>
-                    <div className={`text-[10px] leading-tight mt-0.5 line-clamp-1 ${
-                      isSelected ? 'text-emerald-100' : isDark ? 'text-slate-400' : 'text-gray-400'
-                    }`}>
-                      {level.description}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <label className={`block text-xs font-bold mb-1 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>物理の学習目標・出題リクエスト（任意）</label>
-            <input
-              type="text"
-              value={userProfile.studyGoal}
-              onChange={(e) => setUserProfile(prev => ({ ...prev, studyGoal: e.target.value }))}
-              placeholder="例：共通テスト物理8割目標、力学の立式と電磁気を得意にしたい"
-              className={`w-full px-3 py-2 text-xs border rounded-xl focus:outline-none focus:border-emerald-500 ${
-                isDark
-                  ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-500'
-                  : 'bg-white border-emerald-200 text-gray-800'
-              }`}
-            />
-          </div>
-        </div>
-
-        {/* Gemini APIキー設定（裏側自動処理対応） */}
-        <div className="space-y-3">
-          <div className={`p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
-            isDark
-              ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
-              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-          }`}>
-            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <div>
-              <p className="font-extrabold">APIキー入力不要（裏側で自動処理中）</p>
-              <p className={`text-[11px] mt-0.5 ${isDark ? 'text-emerald-300/80' : 'text-emerald-700'}`}>
-                キーを入力しなくても、そのままノート撮影・AI解説・質問を利用できます。
+              <h1 className="text-lg font-extrabold tracking-tight leading-none flex items-center gap-1.5">
+                物理わかるくん
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-500">
+                  AI Tutor
+                </span>
+              </h1>
+              <p className={`text-[11px] mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                撮るだけで物理の立式・本質・演習が身につく
               </p>
             </div>
           </div>
 
-          <details className={`rounded-xl border p-3 ${
-            isDark ? 'bg-slate-800/60 border-slate-700' : 'bg-gray-50 border-gray-200'
-          }`}>
-            <summary className={`text-xs font-bold cursor-pointer select-none ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>
-              詳細・カスタムAPIキー設定（通常は変更不要）
-            </summary>
-            <div className="mt-3 space-y-3">
-              <div>
-                <label className={`block text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>
-                  個人用 Gemini APIキー（任意・空欄でOK）
-                </label>
-                <div className="relative">
-                  <Key className={`w-4 h-4 absolute left-3 top-3 ${isDark ? 'text-slate-500' : 'text-gray-400'}`} />
-                  <input 
-                    type="password"
-                    placeholder="空欄のまま裏側APIを使用"
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    className={`w-full pl-9 pr-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:border-emerald-500 ${
-                      isDark
-                        ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-500'
-                        : 'bg-white border-gray-300 text-gray-900'
-                    }`}
-                  />
-                </div>
-                {/[^\x21-\x7E]/.test(apiKey.replace(/[\s\u200B-\u200D\uFEFF]/g, '')) && (
-                  <p className={`text-xs font-medium mt-1 ${isDark ? 'text-rose-400' : 'text-red-600'}`}>
-                    ※APIキーに全角文字や日本語が含まれています。半角英数字のキーのみを入力してください。
-                  </p>
-                )}
-              </div>
-              {apiKey.trim() && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const autoUrl = `${window.location.origin}${window.location.pathname}?k=${encodeURIComponent(apiKey.trim())}`;
-                    try {
-                      await navigator.clipboard.writeText(autoUrl);
-                      setCopiedKeyLink(true);
-                      setTimeout(() => setCopiedKeyLink(false), 2500);
-                    } catch {
-                      // ignore clipboard error
-                    }
-                  }}
-                  className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                    isDark
-                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300'
-                      : 'bg-emerald-50/70 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
-                  }`}
-                >
-                  {copiedKeyLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
-                  <span>{copiedKeyLink ? '自動登録リンクをコピーしました！' : 'スマホ用「APIキー自動登録リンク」をコピー'}</span>
-                </button>
-              )}
-              <div>
-                <label className={`block text-xs font-bold mb-1 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>使用モデル</label>
-                <select
-                  value={geminiModel}
-                  onChange={(e) => setGeminiModel(e.target.value)}
-                  className={`w-full px-3 py-2.5 text-xs border rounded-xl focus:outline-none focus:border-emerald-500 ${
-                    isDark
-                      ? 'bg-slate-800 border-slate-700 text-slate-200'
-                      : 'bg-white border-gray-300 text-gray-700'
-                  }`}
-                >
-                  <option value="gemini-3-flash-preview">gemini-3-flash-preview（標準・高速）</option>
-                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（軽量高速）</option>
-                  <option value="gemini-3.8-flash">gemini-3.8-flash（高精度）</option>
-                </select>
-              </div>
-            </div>
-          </details>
-        </div>
-      </div>
-    );
-  };
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setIsImportModalOpen(true)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 border transition ${
+                isDark
+                  ? 'border-slate-700 bg-slate-800 hover:bg-slate-750 text-slate-200'
+                  : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+              title="共有リンク・コードから問題を開く"
+            >
+              <Download className="w-3.5 h-3.5 text-indigo-500" />
+              <span className="hidden sm:inline">問題読込</span>
+            </button>
 
-  // ノート撮影・アップロードUI（スマホの「スキャン」タブとPC左ペインで共用）
-  const renderUploadArea = (isMobileLayout = false) => (
-    <div className="flex flex-col space-y-4">
-      {/* 画像プレビューまたはスキャン案内カード */}
-      {imagePreviewUrl ? (
-        <div className={`relative rounded-2xl overflow-hidden border-2 shadow-sm ${
-          isDark ? 'border-emerald-800 bg-slate-900' : 'border-emerald-200 bg-white'
-        }`}>
-          <img
-            src={imagePreviewUrl}
-            alt="Note Preview"
-            className={`w-full object-contain ${isDark ? 'bg-slate-950' : 'bg-gray-900/5'} ${isMobileLayout ? 'max-h-[300px]' : 'h-[260px] object-cover'}`}
-          />
-          {isAnalyzing && (
-            <div className={`absolute inset-0 backdrop-blur-xs flex flex-col items-center justify-center p-4 text-center ${
-              isDark ? 'bg-slate-950/85' : 'bg-white/80'
-            }`}>
-              <Loader2 className="w-10 h-10 text-emerald-500 animate-spin mb-2" />
-              <p className={`font-bold text-base ${isDark ? 'text-emerald-300' : 'text-emerald-900'}`}>板書ノートを読み解き中...</p>
-              <p className={`text-xs mt-1 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>要点まとめ・解説・確認テストを作成しています</p>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className={`border-2 border-dashed rounded-2xl p-6 text-center flex flex-col items-center justify-center min-h-[200px] ${
-          isDark ? 'border-emerald-800/80 bg-emerald-950/25' : 'border-emerald-300 bg-emerald-50/60'
-        }`}>
-          <div className={`p-4 rounded-full mb-3 ${isDark ? 'bg-emerald-900/50' : 'bg-emerald-100'}`}>
-            <Atom className={`w-8 h-8 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
+            <button
+              onClick={toggleQuickTheme}
+              className={`p-2 rounded-lg border transition ${
+                isDark
+                  ? 'border-slate-700 bg-slate-800 text-amber-400 hover:bg-slate-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+              }`}
+              title="ダーク/ライト切替"
+            >
+              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              onClick={() => setIsSettingsOpen(true)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 border transition ${
+                isDark
+                  ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
+                  : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5 text-indigo-500" />
+              <span>設定</span>
+            </button>
           </div>
-          <p className={`text-base font-bold mb-1 ${isDark ? 'text-emerald-200' : 'text-emerald-900'}`}>物理の板書や図解ノートをスキャン</p>
-          <p className={`text-xs leading-relaxed max-w-xs ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
-            力学・熱力学・波動・電磁気・原子のノートから、現象のイメージ・文字記号・確認テストを自動生成します
-          </p>
         </div>
-      )}
+      </header>
 
-      {/* 出題難易度のワンタップ切替バー（ユーザーデータとして自動保存） */}
-      <div className={`p-3 rounded-2xl border shadow-2xs space-y-2 ${
-        isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200/90'
-      }`}>
-        <div className="flex items-center justify-between">
-          <span className={`text-xs font-bold flex items-center gap-1 ${isDark ? 'text-slate-300' : 'text-gray-600'}`}>
-            <Flame className="w-3.5 h-3.5 text-orange-500" />
-            出題難易度（保存済み）
-          </span>
-          <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${
-            isDark ? currentDifficultyInfo.darkBadgeColor : currentDifficultyInfo.badgeColor
-          }`}>
-            {currentDifficultyInfo.label}
-          </span>
-        </div>
-        <div className="grid grid-cols-4 gap-1.5">
-          {Object.values(DIFFICULTY_LEVELS).map((level) => {
-            const isSelected = userProfile.difficulty === level.id;
+      {/* メインコンテンツ */}
+      <main className="max-w-5xl mx-auto px-4 pt-4 pb-24">
+        {/* ナビゲーションタブ */}
+        <div
+          className={`grid grid-cols-4 gap-1 p-1 rounded-2xl mb-5 border ${
+            isDark ? 'bg-slate-900 border-slate-800' : 'bg-slate-200/70 border-slate-200'
+          }`}
+        >
+          {[
+            { id: 'scan', label: '撮影・履歴', icon: Camera },
+            { id: 'analysis', label: '要点・解説', icon: BookOpen, badge: analysisResult ? '済' : null },
+            { id: 'quiz', label: '理解度診断', icon: Target, badge: totalQuizzes > 0 ? `${answeredQuizCount}/${totalQuizzes}` : null },
+            { id: 'chat', label: '質問チャット', icon: MessageCircle }
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
             return (
               <button
-                key={level.id}
-                type="button"
-                onClick={() => setUserProfile(prev => ({ ...prev, difficulty: level.id }))}
-                className={`py-2 px-1 rounded-xl text-xs font-bold border transition-all ${
-                  isSelected
-                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 transition ${
+                  active
+                    ? isDark
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'bg-white text-indigo-600 shadow-sm'
                     : isDark
-                      ? 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                      : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-emerald-50'
+                      ? 'text-slate-400 hover:text-slate-200'
+                      : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {level.shortLabel}
+                <Icon className="w-4 h-4" />
+                <span>{tab.label}</span>
+                {tab.badge && (
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded-full ${
+                      active
+                        ? isDark
+                          ? 'bg-white/20 text-white'
+                          : 'bg-indigo-100 text-indigo-700'
+                        : isDark
+                          ? 'bg-slate-800 text-slate-300'
+                          : 'bg-slate-300/70 text-slate-700'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
-      </div>
 
-      {/* スマホで片手でも押しやすい2つの大きなアクションボタン */}
-      <div className="grid grid-cols-2 gap-3">
-        <label className="cursor-pointer bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-bold py-3.5 px-3 rounded-2xl shadow-sm flex flex-col items-center justify-center gap-1.5 transition-all text-center">
-          <input
-            type="file"
-            accept="image/*"
-            capture="environment"
-            className="hidden"
-            onChange={handleImageUpload}
-            disabled={isAnalyzing}
-          />
-          <Camera className="w-5 h-5" />
-          <span className="text-xs sm:text-sm">カメラで撮る</span>
-        </label>
-
-        <label className={`cursor-pointer active:scale-[0.98] border-2 font-bold py-3.5 px-3 rounded-2xl shadow-xs flex flex-col items-center justify-center gap-1.5 transition-all text-center ${
-          isDark
-            ? 'bg-slate-900 hover:bg-slate-800 text-emerald-300 border-emerald-800'
-            : 'bg-white hover:bg-emerald-50 text-emerald-800 border-emerald-200'
-        }`}>
-          <input
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleImageUpload}
-            disabled={isAnalyzing}
-          />
-          <ImageIcon className={`w-5 h-5 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-          <span className="text-xs sm:text-sm">写真から選ぶ</span>
-        </label>
-      </div>
-
-      {/* スマホ画面で既に解析済みの場合のショートカット */}
-      {isMobileLayout && analysisResult && !isAnalyzing && (
-        <button
-          type="button"
-          onClick={() => setActiveTab('analysis')}
-          className={`w-full border font-bold py-3.5 px-4 rounded-2xl flex items-center justify-between transition-colors ${
-            isDark
-              ? 'bg-emerald-950/50 hover:bg-emerald-950/80 border-emerald-800 text-emerald-200'
-              : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-900'
-          }`}
-        >
-          <div className="flex items-center gap-2.5 truncate">
-            <BookOpen className={`w-5 h-5 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-            <span className="text-sm truncate">「{analysisResult.title}」の解説を見る</span>
-          </div>
-          <ArrowRight className={`w-4 h-4 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-        </button>
-      )}
-    </div>
-  );
-
-  // 保存済み学習履歴リストUI（スマホのノート撮影タブとPC左サイドバーで共用）
-  const renderStudyHistoryList = () => {
-    if (!studyHistory || studyHistory.length === 0) return null;
-
-    return (
-      <div className={`p-4 rounded-2xl border shadow-2xs space-y-3 ${
-        isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200/90'
-      }`}>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <History className={`w-4 h-4 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-            <span className={`text-xs font-extrabold ${isDark ? 'text-slate-100' : 'text-gray-800'}`}>
-              これまでの学習履歴（{studyHistory.length}件）
-            </span>
-          </div>
-          <span className={`text-[10px] font-medium ${isDark ? 'text-slate-400' : 'text-gray-400'}`}>
-            端末に自動保存
-          </span>
-        </div>
-
-        <div className="space-y-2 max-h-[260px] overflow-y-auto pr-0.5">
-          {studyHistory.map((item) => {
-            const res = item.analysisResult;
-            if (!res) return null;
-            const isCurrent = item.id === currentStudyId;
-            const diffBadge = DIFFICULTY_LEVELS[res.difficulty] || DIFFICULTY_LEVELS.standard;
-            const dateLabel = formatHistoryDate(item.updatedAt);
-
-            return (
-              <div
-                key={item.id}
-                className={`p-3 rounded-xl border transition-all flex items-center justify-between gap-2 ${
-                  isCurrent
-                    ? isDark
-                      ? 'bg-emerald-950/45 border-emerald-700/80'
-                      : 'bg-emerald-50/80 border-emerald-300'
-                    : isDark
-                      ? 'bg-slate-800/60 border-slate-700/80 hover:bg-slate-800'
-                      : 'bg-gray-50/80 border-gray-200/80 hover:bg-gray-100/70'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => handleSelectHistoryItem(item)}
-                  className="flex-1 min-w-0 text-left space-y-1"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {isCurrent && (
-                      <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                        選択中
-                      </span>
-                    )}
-                    {res.field && (
-                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                        isDark
-                          ? 'bg-slate-900 border-slate-700 text-emerald-300'
-                          : 'bg-white border-gray-200 text-emerald-700'
-                      }`}>
-                        {res.field}
-                      </span>
-                    )}
-                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                      isDark ? diffBadge.darkBadgeColor : diffBadge.badgeColor
-                    }`}>
-                      {diffBadge.shortLabel}
-                    </span>
-                    {dateLabel && (
-                      <span className={`text-[10px] flex items-center gap-0.5 ${isDark ? 'text-slate-400' : 'text-gray-400'}`}>
-                        <Clock className="w-2.5 h-2.5" />
-                        {dateLabel}
-                      </span>
-                    )}
-                  </div>
-
-                  <p className={`text-xs sm:text-sm font-bold truncate ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>
-                    {res.title || '無題の物理ノート'}
-                  </p>
-
-                  <div className={`flex items-center gap-3 text-[11px] ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>
-                    <span>
-                      理解度: {item.hasQuizProgress ? (
-                        <strong className={isDark ? 'text-emerald-300' : 'text-emerald-700'}>{item.masteryScore}点</strong>
-                      ) : '未診断'}
-                    </span>
-                    {Array.isArray(item.chatHistory) && item.chatHistory.length > 1 && (
-                      <span>質問履歴 {item.chatHistory.length - 1}件</span>
-                    )}
-                  </div>
-                </button>
-
-                <div className="flex items-center gap-1 shrink-0">
-                  {confirmDeleteId === item.id ? (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteHistoryItem(item.id)}
-                        className="px-2 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold"
-                      >
-                        削除
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className={`px-2 py-1.5 rounded-lg text-[11px] font-bold ${
-                          isDark ? 'bg-slate-700 text-slate-300' : 'bg-gray-200 text-gray-600'
-                        }`}
-                      >
-                        戻す
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(item.id)}
-                        className={`p-2 rounded-lg transition-colors ${
-                          isDark
-                            ? 'text-slate-500 hover:text-rose-400 hover:bg-slate-700/60'
-                            : 'text-gray-400 hover:text-rose-600 hover:bg-gray-200/70'
-                        }`}
-                        title="この履歴を削除"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectHistoryItem(item)}
-                        className={`p-1.5 rounded-lg ${isDark ? 'text-slate-400' : 'text-gray-400'}`}
-                        title="この単元を開く"
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
-  };
-
-  // PC表示時は左ペインにスキャンが常時表示されているため、右ペインは 'analysis' をフォールバック表示
-  const effectiveRightTab = activeTab === 'scan' ? 'analysis' : activeTab;
-
-  const QUICK_PROMPTS = [
-    'この物理現象を日常の例でたとえて！',
-    'なぜこの公式を使うの？立式のコツは？',
-    '正の向きや符号の決め方を教えて！',
-    '登場する文字と単位を整理して！',
-    '極限（0や∞）で式が正しいか確かめて！'
-  ];
-
-  const PHYSICS_SYMBOLS = ['Δ', 'θ', 'μ', 'ω', 'λ', 'π', '²', '√', '→', '±'];
-
-  const handleInsertPhysicsSymbol = (sym) => {
-    setCurrentMessage((prev) => prev + sym);
-  };
-
-  return (
-    <div className={`min-h-[100dvh] font-sans flex flex-col md:flex-row overflow-x-hidden transition-colors duration-200 ${
-      isDark ? 'bg-slate-950 text-slate-100' : 'bg-emerald-50 text-gray-800'
-    }`}>
-      
-      {/* ================= MOBILE TOP HEADER (< md) ================= */}
-      <header className={`md:hidden sticky top-0 z-30 backdrop-blur-md border-b px-3.5 h-14 flex items-center justify-between shadow-2xs shrink-0 transition-colors ${
-        isDark ? 'bg-slate-900/95 border-slate-800' : 'bg-white/95 border-emerald-100'
-      }`}>
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="bg-emerald-500 p-1.5 rounded-xl shrink-0">
-            <Atom className="text-white w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <h1 className={`text-base font-extrabold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-950'}`}>物理わかるくん</h1>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {analysisResult && quizzes.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setIsShareModalOpen(true)}
-              className="bg-emerald-600 active:bg-emerald-700 text-white text-xs font-bold px-2.5 py-2 rounded-xl flex items-center gap-1 shadow-2xs"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>共有</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => { setImportError(''); setIsImportModalOpen(true); }}
-            className={`border text-xs font-bold px-2.5 py-2 rounded-xl flex items-center gap-1 ${
-              isDark
-                ? 'bg-indigo-950/60 active:bg-indigo-900/70 text-indigo-300 border-indigo-800'
-                : 'bg-indigo-50 active:bg-indigo-100 text-indigo-700 border-indigo-200'
-            }`}
-            title="共有コードから問題に挑戦"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>読込</span>
-          </button>
-          <button
-            type="button"
-            onClick={toggleQuickTheme}
-            className={`p-2 rounded-xl border transition-colors ${
-              isDark
-                ? 'bg-slate-800 active:bg-slate-700 text-amber-400 border-slate-700'
-                : 'bg-gray-100 active:bg-gray-200 text-gray-700 border-gray-200'
-            }`}
-            title={isDark ? 'ライトテーマ（白メイン）に切替' : 'ダークテーマ（黒メイン）に切替'}
-          >
-            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsSettingsOpen(true)}
-            className={`relative p-2 rounded-xl border transition-colors ${
-              isDark
-                ? 'bg-slate-800 active:bg-slate-700 text-slate-200 border-slate-700'
-                : 'bg-gray-100 active:bg-gray-200 text-gray-700 border-gray-200'
-            }`}
-            title="学習・外観設定"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* ================= DESKTOP LEFT SIDEBAR (md+) ================= */}
-      <aside className={`hidden md:flex md:w-1/3 lg:w-[380px] border-r p-6 flex-col shadow-lg z-10 h-screen overflow-y-auto shrink-0 transition-colors ${
-        isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-emerald-100'
-      }`}>
-        <div className="flex items-center justify-between gap-2 mb-6">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="bg-emerald-500 p-2 rounded-xl shrink-0">
-              <Atom className="text-white w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h1 className={`text-lg font-bold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-emerald-900'}`}>物理わかるくん</h1>
-              <p className={`text-[11px] font-medium ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`}>力学・熱・波動・電磁気・原子対応</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={toggleQuickTheme}
-              className={`p-2 rounded-xl border transition-colors ${
-                isDark
-                  ? 'bg-slate-800 hover:bg-slate-700 text-amber-400 border-slate-700'
-                  : 'bg-gray-100 hover:bg-gray-200 text-gray-700 border-gray-200'
-              }`}
-              title={isDark ? 'ライトテーマ（白メイン）に切替' : 'ダークテーマ（黒メイン）に切替'}
-            >
-              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => { setImportError(''); setIsImportModalOpen(true); }}
-              className={`text-xs font-bold border px-2.5 py-2 rounded-xl flex items-center gap-1 transition-colors ${
-                isDark
-                  ? 'bg-indigo-950/60 text-indigo-300 hover:bg-indigo-900/70 border-indigo-800'
-                  : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200'
-              }`}
-              title="友達から送られた共有問題コードを読み込みます"
-            >
-              <Download className="w-3.5 h-3.5" />
-              共有挑戦
-            </button>
-          </div>
-        </div>
-
-        {/* API Settings Box */}
-        <div className={`p-4 rounded-2xl border mb-6 ${
-          isDark ? 'bg-slate-800/50 border-slate-800' : 'bg-gray-50 border-gray-200'
-        }`}>
-          <div className="flex items-center gap-2 mb-3">
-            <Settings className={`w-4 h-4 ${isDark ? 'text-slate-400' : 'text-gray-500'}`} />
-            <span className={`text-sm font-bold ${isDark ? 'text-slate-200' : 'text-gray-700'}`}>Gemini API・学習設定</span>
-          </div>
-          {renderApiSettingsContent()}
-        </div>
-
-        <div className="flex-1 flex flex-col space-y-5">
-          <div>
-            <h2 className={`text-xs font-bold mb-3 uppercase tracking-wider ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>ノートをスキャン</h2>
-            {renderUploadArea(false)}
-          </div>
-          {renderStudyHistoryList()}
-        </div>
-
-        {/* Feature Highlights */}
-        <div className="mt-6 space-y-3">
-          <div className={`flex items-start gap-3 p-3.5 rounded-xl border ${
-            isDark ? 'bg-emerald-950/30 border-emerald-900/70' : 'bg-emerald-50/60 border-emerald-100'
-          }`}>
-            <Compass className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-            <p className={`text-xs leading-relaxed ${isDark ? 'text-emerald-300' : 'text-emerald-800'}`}>公式の丸暗記ではなく「なぜその現象が起きるのか・どう立式するか」を噛み砕いて解説します。</p>
-          </div>
-          <div className={`flex items-start gap-3 p-3.5 rounded-xl border ${
-            isDark ? 'bg-blue-950/30 border-blue-900/70' : 'bg-blue-50/60 border-blue-100'
-          }`}>
-            <MessageCircle className="w-4 h-4 text-blue-500 shrink-0 mt-0.5" />
-            <p className={`text-xs leading-relaxed ${isDark ? 'text-blue-300' : 'text-blue-800'}`}>符号の決め方や文字の意味など、物理でつまずきやすい疑問を何度でも質問できます。</p>
-          </div>
-        </div>
-      </aside>
-
-      {/* ================= MAIN CONTENT AREA ================= */}
-      <main className={`flex-1 flex flex-col md:h-screen min-w-0 transition-colors ${
-        isDark ? 'bg-slate-950' : 'bg-gray-50'
-      }`}>
-        
-        {/* Desktop Top Tabs (md+) */}
-        <div className={`hidden md:flex items-center justify-between border-b px-6 pt-3 shrink-0 transition-colors ${
-          isDark ? 'border-slate-800 bg-slate-900' : 'border-gray-200 bg-white'
-        }`}>
-          <div className="flex">
-            <button
-              type="button"
-              onClick={() => setActiveTab('analysis')}
-              className={`px-5 py-3 font-medium text-sm flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-                effectiveRightTab === 'analysis' 
-                  ? isDark
-                    ? 'border-emerald-500 text-emerald-400 font-bold'
-                    : 'border-emerald-500 text-emerald-700 font-bold'
-                  : isDark
-                    ? 'border-transparent text-slate-400 hover:text-slate-200'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              <BookOpen className="w-4 h-4" />
-              まとめと解説
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('quiz')}
-              className={`px-5 py-3 font-medium text-sm flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-                effectiveRightTab === 'quiz' 
-                  ? isDark
-                    ? 'border-emerald-500 text-emerald-400 font-bold'
-                    : 'border-emerald-500 text-emerald-700 font-bold'
-                  : isDark
-                    ? 'border-transparent text-slate-400 hover:text-slate-200'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              <BarChart3 className="w-4 h-4" />
-              演習・理解度診断
-              {analysisResult && quizzes.length > 0 && (
-                <span className={`ml-1 px-2 py-0.5 text-xs font-bold rounded-full ${
-                  hasQuizProgress
-                    ? isDark ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-emerald-100 text-emerald-800'
-                    : isDark ? 'bg-slate-800 text-slate-300' : 'bg-gray-100 text-gray-600'
-                }`}>
-                  {hasQuizProgress ? `${masteryScore}点` : `${quizzes.length}問`}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('chat')}
-              className={`px-5 py-3 font-medium text-sm flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-                effectiveRightTab === 'chat' 
-                  ? isDark
-                    ? 'border-emerald-500 text-emerald-400 font-bold'
-                    : 'border-emerald-500 text-emerald-700 font-bold'
-                  : isDark
-                    ? 'border-transparent text-slate-400 hover:text-slate-200'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
-              }`}
-            >
-              <MessageCircle className="w-4 h-4" />
-              チューターに質問
-            </button>
-          </div>
-
-          {analysisResult && quizzes.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setIsShareModalOpen(true)}
-              className="mb-2 ml-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3.5 py-2 rounded-xl shadow-sm flex items-center gap-1.5 transition-colors shrink-0"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              問題を共有
-            </button>
-          )}
-        </div>
-
-        {/* --- MOBILE SCAN TAB VIEW (< md & activeTab === 'scan') --- */}
+        {/* ==================== タブ1: 撮影・履歴 ==================== */}
         {activeTab === 'scan' && (
-          <div className="md:hidden flex-1 overflow-y-auto p-4 pb-24 space-y-5 animate-fade-in">
-            {renderUploadArea(true)}
-
-            {renderStudyHistoryList()}
-
-            <div className={`p-4 rounded-2xl border shadow-2xs space-y-3 ${
-              isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200/80'
-            }`}>
-              <p className={`text-xs font-bold uppercase tracking-wider ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>物理わかるくんの使い方</p>
-              <div className="flex items-start gap-3">
-                <span className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
-                  isDark ? 'bg-emerald-950 text-emerald-300' : 'bg-emerald-100 text-emerald-700'
-                }`}>1</span>
-                <p className={`text-xs leading-relaxed pt-0.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>物理の板書や図解ノートを撮影すると、分野判定・文字記号の意味・現象解説を自動作成します。</p>
-              </div>
-              <div className="flex items-start gap-3">
-                <span className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
-                  isDark ? 'bg-blue-950 text-blue-300' : 'bg-blue-100 text-blue-700'
-                }`}>2</span>
-                <p className={`text-xs leading-relaxed pt-0.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>下の「理解度診断」で物理の4択テストとアンケートに答えて理解度をスコア化！</p>
-              </div>
-              <div className="flex items-start gap-3">
-                <span className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
-                  isDark ? 'bg-indigo-950 text-indigo-300' : 'bg-indigo-100 text-indigo-700'
-                }`}>3</span>
-                <p className={`text-xs leading-relaxed pt-0.5 ${isDark ? 'text-slate-300' : 'text-gray-700'}`}>立式のコツや符号ミスなど、納得いくまで物理専用チューターに質問できます。</p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* --- ANALYSIS TAB VIEW --- */}
-        {((activeTab === 'analysis') || (activeTab === 'scan')) && (
-          <div className={`${activeTab === 'scan' ? 'hidden md:block' : 'block'} flex-1 overflow-y-auto p-4 pb-24 md:p-8 md:pb-8`}>
-            <div className="max-w-3xl mx-auto">
-              {!analysisResult && !isAnalyzing && (
-                <div className={`flex flex-col items-center justify-center min-h-[360px] text-center px-4 ${
-                  isDark ? 'text-slate-500' : 'text-gray-400'
-                }`}>
-                  <ImageIcon className={`w-14 h-14 mb-3 ${isDark ? 'text-slate-700' : 'text-gray-300'}`} />
-                  <p className="text-sm leading-relaxed mb-4">
-                    まだノートが読み込まれていません。<br className="md:hidden" />ノートの画像をスキャンするか、共有問題コードを読み込んでください。
+          <div className="space-y-6">
+            <div
+              className={`rounded-2xl p-5 sm:p-6 border shadow-sm ${
+                isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold flex items-center gap-2">
+                    <Camera className="w-5 h-5 text-indigo-500" />
+                    物理ノート・プリントを撮影して解析
+                  </h2>
+                  <p className={`text-xs mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    高画質写真も自動で軽量最適化して送信します。
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('scan')}
-                    className="md:hidden bg-emerald-600 text-white text-sm font-bold px-5 py-3 rounded-2xl shadow-sm flex items-center gap-2"
-                  >
-                    <Camera className="w-4 h-4" />
-                    ノート撮影画面へ
-                  </button>
                 </div>
-              )}
 
-              {isAnalyzing && (
-                <div className="space-y-4 animate-pulse">
-                  <div className={`h-7 rounded-lg w-2/3 ${isDark ? 'bg-slate-800' : 'bg-gray-200'}`}></div>
-                  <div className={`h-36 rounded-2xl w-full ${isDark ? 'bg-slate-800' : 'bg-gray-200'}`}></div>
-                  <div className={`h-48 rounded-2xl w-full ${isDark ? 'bg-slate-800' : 'bg-gray-200'}`}></div>
-                </div>
-              )}
+                <span
+                  className={`text-xs font-bold px-2.5 py-1 rounded-full border ${
+                    isDark ? currentDifficultyInfo.darkBadgeColor : currentDifficultyInfo.badgeColor
+                  }`}
+                >
+                  出題レベル: {currentDifficultyInfo.label}
+                </span>
+              </div>
 
-              {analysisResult && !isAnalyzing && (
-                <div className="space-y-5 md:space-y-8 animate-fade-in">
-                  
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      {analysisResult.field && (
-                        <span className={`inline-flex items-center gap-1 text-xs font-extrabold px-2.5 py-1 rounded-full border mb-2 ${
-                          isDark
-                            ? 'bg-emerald-950/70 border-emerald-800 text-emerald-300'
-                            : 'bg-emerald-100/80 border-emerald-200 text-emerald-800'
-                        }`}>
-                          <Atom className="w-3.5 h-3.5" />
-                          分野：{analysisResult.field}
-                        </span>
-                      )}
-                      <h2 className={`text-xl sm:text-2xl md:text-3xl font-extrabold mb-1.5 leading-snug ${
-                        isDark ? 'text-slate-100' : 'text-gray-900'
-                      }`}>
-                        <MathText text={analysisResult.title || '無題の物理ノート'} katexLoaded={katexLoaded} />
-                      </h2>
-                      <div className="h-1 w-16 bg-emerald-500 rounded"></div>
-                    </div>
-                    {analysisResult.sharedFromScore !== null && analysisResult.sharedFromScore !== undefined && (
-                      <div className={`border px-3.5 py-2 rounded-xl text-xs font-bold ${
-                        isDark ? 'bg-indigo-950/70 border-indigo-800 text-indigo-300' : 'bg-indigo-50 border-indigo-200 text-indigo-800'
-                      }`}>
-                        共有元の理解度スコア: <span className="text-sm">{analysisResult.sharedFromScore}点</span>
-                      </div>
+              {/* カメラ・画像選択ボタン */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                <label className="cursor-pointer flex items-center justify-center gap-2 py-3.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-sm transition">
+                  <Camera className="w-5 h-5" />
+                  <span>カメラでノートを撮影</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleImageChange}
+                    className="hidden"
+                  />
+                </label>
+
+                <label
+                  className={`cursor-pointer flex items-center justify-center gap-2 py-3.5 px-4 rounded-xl border font-bold text-sm transition ${
+                    isDark
+                      ? 'border-slate-700 bg-slate-800 hover:bg-slate-750 text-slate-200'
+                      : 'border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  <ImageIcon className="w-5 h-5 text-indigo-500" />
+                  <span>写真ライブラリから選択</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImageChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {/* 画像プレビュー＆解析実行 */}
+              {imagePreviewUrl ? (
+                <div className="space-y-4">
+                  <div className="relative rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-black/5">
+                    <img
+                      src={imagePreviewUrl}
+                      alt="選択されたノート"
+                      className="max-h-80 w-full object-contain mx-auto"
+                    />
+                    {imageData?.compressedSizeKB && (
+                      <span className="absolute bottom-2 right-2 text-[11px] font-bold px-2 py-1 rounded-md bg-black/70 text-white">
+                        送信最適化済み ({imageData.compressedSizeKB} KB)
+                      </span>
                     )}
                   </div>
 
-                  {/* 要点まとめ */}
-                  <div className={`p-4 sm:p-6 rounded-2xl shadow-xs border ${
-                    isDark ? 'bg-slate-900 border-emerald-900/70' : 'bg-white border-emerald-100'
-                  }`}>
-                    <div className="flex items-center gap-2 mb-3.5">
-                      <BookMarked className={`w-5 h-5 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-                      <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-emerald-300' : 'text-emerald-900'}`}>物理法則・立式の要点</h3>
-                    </div>
-                    <ul className="space-y-3">
-                      {analysisResult.summary?.map((item, idx) => (
-                        <li key={idx} className={`flex items-start gap-2.5 text-sm sm:text-base ${
-                          isDark ? 'text-slate-200' : 'text-gray-700'
-                        }`}>
-                          <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 mt-0.5 ${
-                            isDark ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-emerald-100 text-emerald-700'
-                          }`}>{idx + 1}</span>
-                          <span className="leading-relaxed">
-                            <MathText text={item} katexLoaded={katexLoaded} />
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  {/* 登場する物理量・文字記号・単位ミニ辞典 */}
-                  {analysisResult.keySymbols && analysisResult.keySymbols.length > 0 && (
-                    <div className={`p-4 sm:p-6 rounded-2xl shadow-xs border ${
-                      isDark ? 'bg-slate-900 border-violet-900/70' : 'bg-white border-violet-100'
-                    }`}>
-                      <div className="flex items-center gap-2 mb-3.5">
-                        <Compass className={`w-5 h-5 shrink-0 ${isDark ? 'text-violet-400' : 'text-violet-600'}`} />
-                        <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-violet-300' : 'text-violet-950'}`}>登場する物理量・文字記号と単位</h3>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {analysisResult.keySymbols.map((sym, idx) => (
-                          <div
-                            key={idx}
-                            className={`p-3 rounded-xl border flex items-center justify-between gap-3 ${
-                              isDark ? 'bg-violet-950/25 border-violet-900/60' : 'bg-violet-50/50 border-violet-100'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span className={`px-2.5 py-1 rounded-lg font-bold text-sm shrink-0 border ${
-                                isDark
-                                  ? 'bg-slate-800 border-violet-800 text-violet-200'
-                                  : 'bg-white border-violet-200 text-violet-900'
-                              }`}>
-                                <MathText text={sym.symbol} katexLoaded={katexLoaded} />
-                              </span>
-                              <span className={`text-xs sm:text-sm leading-snug ${isDark ? 'text-slate-200' : 'text-gray-700'}`}>
-                                <MathText text={sym.meaning} katexLoaded={katexLoaded} />
-                              </span>
-                            </div>
-                            {sym.unit && sym.unit !== '-' && (
-                              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
-                                isDark ? 'bg-slate-800 text-slate-300' : 'bg-white text-gray-600 border border-gray-200'
-                              }`}>
-                                単位: <MathText text={sym.unit} katexLoaded={katexLoaded} />
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 詳しい解説 */}
-                  <div className={`p-4 sm:p-6 rounded-2xl shadow-xs border ${
-                    isDark ? 'bg-slate-900 border-blue-900/70' : 'bg-white border-blue-100'
-                  }`}>
-                    <div className="flex items-center gap-2 mb-3.5">
-                      <Sparkles className={`w-5 h-5 shrink-0 ${isDark ? 'text-blue-400' : 'text-blue-600'}`} />
-                      <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-blue-300' : 'text-blue-900'}`}>物理現象イメージ＆チューター解説</h3>
-                    </div>
-                    <div className={`text-sm sm:text-base leading-relaxed whitespace-pre-wrap ${
-                      isDark ? 'text-slate-200' : 'text-gray-700'
-                    }`}>
-                      <MathText text={analysisResult.explanation} katexLoaded={katexLoaded} />
-                    </div>
-                  </div>
-
-                  {/* 次のアクション導線 */}
-                  <div className="bg-gradient-to-r from-emerald-600 to-teal-600 p-5 sm:p-6 rounded-2xl text-white shadow-md flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
-                    <div>
-                      <h3 className="text-base sm:text-lg font-bold mb-1">理解度を数値でチェックしよう！</h3>
-                      <p className="text-xs sm:text-sm text-emerald-100 leading-relaxed">
-                        AIが作成した{quizzes.length}問の確認テストと簡単なアンケートで、今の理解度スコアを診断します。
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('quiz')}
-                      className="bg-white text-emerald-800 active:bg-emerald-50 hover:bg-emerald-50 px-5 py-3.5 rounded-xl font-bold text-sm shadow-sm transition-colors flex items-center justify-center gap-2 shrink-0"
-                    >
-                      <BarChart3 className="w-4 h-4" />
-                      テスト＆理解度診断へ
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* --- QUIZ & MASTERY DIAGNOSIS TAB VIEW --- */}
-        {activeTab === 'quiz' && (
-          <div className="flex-1 overflow-y-auto p-4 pb-24 md:p-8 md:pb-8">
-            <div className="max-w-3xl mx-auto space-y-6 md:space-y-8 animate-fade-in">
-              {!analysisResult ? (
-                <div className={`flex flex-col items-center justify-center min-h-[360px] text-center px-4 ${
-                  isDark ? 'text-slate-500' : 'text-gray-400'
-                }`}>
-                  <BarChart3 className={`w-14 h-14 mb-3 ${isDark ? 'text-slate-700' : 'text-gray-300'}`} />
-                  <p className="text-sm mb-4">先にノートをスキャンするか、共有問題コードを読み込んでください。</p>
                   <button
-                    type="button"
-                    onClick={() => setActiveTab('scan')}
-                    className="md:hidden bg-emerald-600 text-white text-sm font-bold px-5 py-3 rounded-2xl shadow-sm flex items-center gap-2"
+                    onClick={analyzeImage}
+                    disabled={isAnalyzing}
+                    className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 disabled:opacity-60 text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 shadow-md transition"
                   >
-                    <Camera className="w-4 h-4" />
-                    ノート撮影画面へ
+                    {isAnalyzing ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                        <span>物理法則と数式を解析中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-5 h-5" />
+                        <span>このノートをAIで解析する</span>
+                      </>
+                    )}
                   </button>
                 </div>
               ) : (
-                <>
-                  {/* 1. 総合理解度スコアダッシュボード */}
-                  {(() => {
-                    const info = getMasteryInfo(masteryScore);
-                    const radius = 38;
-                    const circumference = 2 * Math.PI * radius;
-                    const strokeDashoffset = circumference - (masteryScore / 100) * circumference;
+                <div
+                  className={`rounded-xl border-2 border-dashed p-6 text-center ${
+                    isDark ? 'border-slate-800 bg-slate-950/50' : 'border-slate-200 bg-slate-50'
+                  }`}
+                >
+                  <p className={`text-xs sm:text-sm mb-3 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    手元にノートがない場合は、サンプル問題で機能をお試しいただけます
+                  </p>
+                  <button
+                    onClick={handleLoadSample}
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold border transition ${
+                      isDark
+                        ? 'border-indigo-500/40 bg-indigo-950/40 text-indigo-300 hover:bg-indigo-900/50'
+                        : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                    }`}
+                  >
+                    <Lightbulb className="w-4 h-4" />
+                    サンプルノート（斜面の運動）で試す
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 保存済み学習履歴 */}
+            <div
+              className={`rounded-2xl p-5 border shadow-sm ${
+                isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-sm sm:text-base font-extrabold flex items-center gap-2">
+                  <History className="w-4 h-4 text-indigo-500" />
+                  最近の学習履歴（最大{MAX_HISTORY_ITEMS}件自動保存）
+                </h3>
+                <span className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  {studyHistory.length}件
+                </span>
+              </div>
+
+              {studyHistory.length === 0 ? (
+                <p className={`text-xs py-4 text-center ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                  まだ履歴がありません。ノートを撮影して解析するとここに自動保存されます。
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {studyHistory.map((item) => {
+                    const isSelected = item.id === currentStudyId;
+                    return (
+                      <div
+                        key={item.id}
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition ${
+                          isSelected
+                            ? isDark
+                              ? 'border-indigo-500 bg-indigo-950/30'
+                              : 'border-indigo-300 bg-indigo-50/60'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/40 hover:border-slate-700'
+                              : 'border-slate-200 bg-slate-50/60 hover:border-slate-300'
+                        }`}
+                      >
+                        <button
+                          onClick={() => handleSelectHistory(item)}
+                          className="flex-1 text-left min-w-0"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-extrabold truncate">
+                              {item.analysisResult?.title || '無題のノート'}
+                            </span>
+                            {item.hasQuizProgress && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 shrink-0">
+                                理解度 {item.masteryScore}点
+                              </span>
+                            )}
+                          </div>
+                          <div className={`text-[11px] mt-0.5 flex items-center gap-2 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            <span>{item.analysisResult?.field || '高校物理'}</span>
+                            <span>•</span>
+                            <span className="inline-flex items-center gap-0.5">
+                              <Clock className="w-3 h-3" />
+                              {formatHistoryDate(item.updatedAt)}
+                            </span>
+                          </div>
+                        </button>
+
+                        {confirmDeleteId === item.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              onClick={() => handleDeleteHistory(item.id)}
+                              className="px-2 py-1 rounded bg-rose-600 text-white text-[11px] font-bold"
+                            >
+                              削除
+                            </button>
+                            <button
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2 py-1 rounded bg-slate-500/20 text-xs"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => setConfirmDeleteId(item.id)}
+                            className={`p-1.5 rounded-lg transition ${
+                              isDark ? 'text-slate-500 hover:text-rose-400' : 'text-slate-400 hover:text-rose-600'
+                            }`}
+                            title="履歴を削除"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== タブ2: 要点・解説 ==================== */}
+        {activeTab === 'analysis' && (
+          <div>
+            {!analysisResult ? (
+              <div
+                className={`rounded-2xl p-8 text-center border ${
+                  isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                }`}
+              >
+                <BookOpen className="w-10 h-10 text-indigo-500 mx-auto mb-3 opacity-80" />
+                <p className="font-bold text-sm mb-2">まだ解析されたノートがありません</p>
+                <p className={`text-xs mb-4 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  「撮影・履歴」タブからノートを撮影するか、サンプル問題を読み込んでください。
+                </p>
+                <button
+                  onClick={() => setActiveTab('scan')}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold"
+                >
+                  撮影画面へ移動
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {/* タイトルカード */}
+                <div
+                  className={`rounded-2xl p-5 border shadow-sm ${
+                    isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-500">
+                      {analysisResult.field}
+                    </span>
+                    <button
+                      onClick={() => handleOpenShareModal('question')}
+                      className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                        isDark
+                          ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
+                          : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-indigo-500" />
+                      問題を友達に共有
+                    </button>
+                  </div>
+                  <h2 className="text-lg sm:text-xl font-extrabold">{analysisResult.title}</h2>
+                </div>
+
+                {/* 3行要点まとめ */}
+                <div
+                  className={`rounded-2xl p-5 border shadow-sm ${
+                    isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <h3 className="text-sm font-extrabold flex items-center gap-2 mb-3 text-indigo-500">
+                    <Sparkles className="w-4 h-4" />
+                    重要ポイント整理
+                  </h3>
+                  <ul className="space-y-2.5">
+                    {(analysisResult.summary || []).map((point, idx) => (
+                      <li key={idx} className="flex items-start gap-2.5 text-sm leading-relaxed">
+                        <span className="w-5 h-5 rounded-full bg-indigo-500/15 text-indigo-500 font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                          {idx + 1}
+                        </span>
+                        <div>
+                          <MathText text={point} katexLoaded={katexLoaded} />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {/* 登場する物理量・文字記号 */}
+                {analysisResult.keySymbols && analysisResult.keySymbols.length > 0 && (
+                  <div
+                    className={`rounded-2xl p-5 border shadow-sm ${
+                      isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <h3 className="text-sm font-extrabold flex items-center gap-2 mb-3 text-emerald-500">
+                      <Compass className="w-4 h-4" />
+                      登場する文字・単位チェック
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {analysisResult.keySymbols.map((sym, idx) => (
+                        <div
+                          key={idx}
+                          className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
+                            isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-slate-50 border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span className="font-bold text-base text-indigo-500">
+                              <MathText text={sym.symbol} katexLoaded={katexLoaded} />
+                            </span>
+                            <span className="text-xs font-medium">
+                              <MathText text={sym.meaning} katexLoaded={katexLoaded} />
+                            </span>
+                          </div>
+                          <span className={`text-xs px-2 py-0.5 rounded ${isDark ? 'bg-slate-800 text-slate-300' : 'bg-white text-slate-600 border border-slate-200'}`}>
+                            <MathText text={sym.unit} katexLoaded={katexLoaded} />
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* ステップ解説 */}
+                <div
+                  className={`rounded-2xl p-5 border shadow-sm ${
+                    isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <h3 className="text-sm font-extrabold flex items-center gap-2 mb-3 text-amber-500">
+                    <BookMarked className="w-4 h-4" />
+                    物理的イメージと立式のステップ解説
+                  </h3>
+                  <div className="text-sm leading-relaxed whitespace-pre-wrap space-y-2">
+                    <MathText text={analysisResult.explanation} katexLoaded={katexLoaded} />
+                  </div>
+                </div>
+
+                {/* 次のアクション導線 */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    onClick={() => setActiveTab('quiz')}
+                    className="py-3.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition"
+                  >
+                    <Target className="w-4 h-4" />
+                    確認テスト（{totalQuizzes}問）に挑戦する
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() => setActiveTab('chat')}
+                    className={`py-3.5 px-4 rounded-xl border font-bold text-sm flex items-center justify-center gap-2 transition ${
+                      isDark
+                        ? 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200'
+                        : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <MessageCircle className="w-4 h-4 text-indigo-500" />
+                    わからない箇所をAIに質問する
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ==================== タブ3: 理解度診断 ==================== */}
+        {activeTab === 'quiz' && (
+          <div>
+            {!analysisResult ? (
+              <div
+                className={`rounded-2xl p-8 text-center border ${
+                  isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                }`}
+              >
+                <Target className="w-10 h-10 text-indigo-500 mx-auto mb-3 opacity-80" />
+                <p className="font-bold text-sm mb-2">演習問題がまだありません</p>
+                <p className={`text-xs mb-4 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  ノートを解析するか、共有リンクから問題を読み込んでください。
+                </p>
+                <button
+                  onClick={() => setActiveTab('scan')}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold"
+                >
+                  撮影・読込へ移動
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {/* 理解度スコアボード */}
+                <div
+                  className={`rounded-2xl p-5 border shadow-sm ${
+                    isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                    <div>
+                      <h2 className="text-base font-extrabold flex items-center gap-2">
+                        <Award className="w-5 h-5 text-amber-500" />
+                        リアルタイム理解度スコア
+                      </h2>
+                      <p className={`text-xs mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                        テスト正答率（60%）＋ セルフチェック（40%）で算出
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => handleOpenShareModal(hasQuizProgress ? 'result' : 'question')}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 transition"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      結果・問題を共有
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className={`p-3 rounded-xl border ${isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-indigo-50/70 border-indigo-100'}`}>
+                      <div className="text-[11px] font-bold text-indigo-500">総合理解度</div>
+                      <div className="text-2xl font-extrabold mt-0.5">{masteryScore}<span className="text-xs ml-0.5">点</span></div>
+                    </div>
+                    <div className={`p-3 rounded-xl border ${isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-emerald-50/70 border-emerald-100'}`}>
+                      <div className="text-[11px] font-bold text-emerald-500">テスト正答率</div>
+                      <div className="text-2xl font-extrabold mt-0.5">{accuracyRate}<span className="text-xs ml-0.5">%</span></div>
+                      <div className="text-[10px] opacity-70">{correctQuizCount}/{totalQuizzes}問正解</div>
+                    </div>
+                    <div className={`p-3 rounded-xl border ${isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-amber-50/70 border-amber-100'}`}>
+                      <div className="text-[11px] font-bold text-amber-500">累計演習実績</div>
+                      <div className="text-2xl font-extrabold mt-0.5">{userProfile.totalCorrect}<span className="text-xs ml-0.5">問</span></div>
+                      <div className="text-[10px] opacity-70">全{userProfile.totalAnswered}問中</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4択演習問題リスト */}
+                <div className="space-y-4">
+                  {quizzes.map((quiz, qIdx) => {
+                    const selected = userAnswers[qIdx];
+                    const isAnswered = selected !== undefined;
+                    const isCorrect = selected === quiz.correctIndex;
+                    const verifyStatus = quizVerifyResults[qIdx];
 
                     return (
-                      <div className={`p-4 sm:p-6 rounded-2xl border shadow-xs transition-all ${
-                        isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200'
-                      }`}>
-                        <div className="flex flex-col sm:flex-row items-center gap-4 sm:gap-6">
-                          {/* 円形スコアゲージ */}
-                          <div className="relative w-24 h-24 sm:w-28 sm:h-28 flex items-center justify-center shrink-0">
-                            <svg className="w-full h-full -rotate-90" viewBox="0 0 96 96">
-                              <circle cx="48" cy="48" r={radius} stroke={isDark ? '#1e293b' : '#e5e7eb'} strokeWidth="8" fill="none" />
-                              <circle
-                                cx="48"
-                                cy="48"
-                                r={radius}
-                                stroke={info.stroke}
-                                strokeWidth="8"
-                                strokeLinecap="round"
-                                fill="none"
-                                strokeDasharray={circumference}
-                                strokeDashoffset={strokeDashoffset}
-                                className="transition-all duration-700 ease-out"
-                              />
-                            </svg>
-                            <div className="absolute inset-0 flex flex-col items-center justify-center">
-                              <span className={`text-[11px] font-bold ${isDark ? 'text-slate-400' : 'text-gray-400'}`}>理解度</span>
-                              <span className={`text-xl sm:text-2xl font-extrabold ${info.color}`}>
-                                {masteryScore}<span className={`text-xs font-normal ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>点</span>
-                              </span>
-                            </div>
-                          </div>
+                      <div
+                        key={quiz.id || qIdx}
+                        className={`rounded-2xl p-5 border shadow-sm ${
+                          isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-3">
+                          <span className="text-xs font-extrabold px-2.5 py-1 rounded-lg bg-indigo-500/15 text-indigo-500">
+                            Q{qIdx + 1}
+                          </span>
 
-                          {/* 内訳バーとフィードバック */}
-                          <div className="flex-1 w-full space-y-3">
-                            <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
-                              <div className="flex items-center gap-1.5">
-                                <Award className={`w-5 h-5 ${info.color}`} />
-                                <span className={`text-base sm:text-lg font-bold ${info.color}`}>
-                                  ランク {info.rank}：{info.label}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => setIsShareModalOpen(true)}
-                                className={`text-xs font-bold border px-3 py-2 rounded-xl flex items-center gap-1.5 transition-colors ${
-                                  isDark
-                                    ? 'bg-emerald-950/60 text-emerald-300 active:bg-emerald-900/70 border-emerald-800'
-                                    : 'bg-emerald-50 text-emerald-700 active:bg-emerald-100 border-emerald-200'
-                                }`}
-                              >
-                                <Share2 className="w-3.5 h-3.5" />
-                                問題とスコアを共有
-                              </button>
-                            </div>
-
-                            {/* 2つの指標メーター */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                              <div className={`p-3 rounded-xl border ${
-                                isDark ? 'bg-slate-800/70 border-slate-700/80' : 'bg-gray-50 border-gray-100'
-                              }`}>
-                                <div className={`flex justify-between text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-600'}`}>
-                                  <span>確認テスト正答率 (60%)</span>
-                                  <span>{correctQuizCount}/{totalQuizzes}問 ({accuracyRate}%)</span>
-                                </div>
-                                <div className={`w-full h-2 rounded-full overflow-hidden ${isDark ? 'bg-slate-700' : 'bg-gray-200'}`}>
-                                  <div className="bg-emerald-500 h-full transition-all duration-500" style={{ width: `${accuracyRate}%` }} />
-                                </div>
-                              </div>
-                              <div className={`p-3 rounded-xl border ${
-                                isDark ? 'bg-slate-800/70 border-slate-700/80' : 'bg-gray-50 border-gray-100'
-                              }`}>
-                                <div className={`flex justify-between text-xs font-bold mb-1.5 ${isDark ? 'text-slate-300' : 'text-gray-600'}`}>
-                                  <span>自己理解度アンケート (40%)</span>
-                                  <span>{answeredSurveyCount}/{SURVEY_ITEMS.length}項目 ({surveyRate}%)</span>
-                                </div>
-                                <div className={`w-full h-2 rounded-full overflow-hidden ${isDark ? 'bg-slate-700' : 'bg-gray-200'}`}>
-                                  <div className="bg-blue-500 h-full transition-all duration-500" style={{ width: `${surveyRate}%` }} />
-                                </div>
-                              </div>
-                            </div>
-
-                            <p className={`text-xs px-3 py-2.5 rounded-xl border leading-relaxed ${
-                              isDark ? 'text-slate-300 bg-slate-800/60 border-slate-700/80' : 'text-gray-600 bg-gray-50 border-gray-100'
-                            }`}>
-                              {getMetaCognitionFeedback()}
-                            </p>
-                          </div>
+                          {/* AI再検算チェックボタン */}
+                          <button
+                            onClick={() => handleVerifyQuiz(qIdx)}
+                            disabled={verifyingQuizIndex === qIdx}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                              verifyStatus
+                                ? verifyStatus.isValid
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                                  : 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                                : isDark
+                                  ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300'
+                                  : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {verifyingQuizIndex === qIdx ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>独立検算中...</span>
+                              </>
+                            ) : verifyStatus ? (
+                              <>
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>{verifyStatus.isValid ? 'AI検算済み（正常）' : 'AI検算で自動修正済み'}</span>
+                              </>
+                            ) : (
+                              <>
+                                <AlertTriangle className="w-3 h-3 text-amber-500" />
+                                <span>この答えおかしくない？AI再検算</span>
+                              </>
+                            )}
+                          </button>
                         </div>
 
-                        {hasQuizProgress && (
-                          <div className={`mt-4 pt-3.5 border-t flex justify-end ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-                            <button
-                              type="button"
-                              onClick={handleAskTutorWithDiagnosis}
-                              className="w-full sm:w-auto text-xs font-bold bg-blue-600 active:bg-blue-700 text-white px-4 py-3 rounded-xl flex items-center justify-center gap-1.5 transition-colors shadow-xs"
-                            >
-                              <MessageCircle className="w-4 h-4" />
-                              この診断結果をもとにチューターに復習相談する
-                            </button>
+                        {verifyStatus && (
+                          <div
+                            className={`mb-3 p-2.5 rounded-xl text-xs border ${
+                              verifyStatus.isValid
+                                ? isDark
+                                  ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-300'
+                                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : isDark
+                                  ? 'bg-amber-950/30 border-amber-800/60 text-amber-300'
+                                  : 'bg-amber-50 border-amber-200 text-amber-800'
+                            }`}
+                          >
+                            <strong>検算レポート：</strong>
+                            <MathText text={verifyStatus.reason} katexLoaded={katexLoaded} />
+                          </div>
+                        )}
+
+                        <div className="text-sm sm:text-base font-bold leading-relaxed mb-4">
+                          <MathText text={quiz.question} katexLoaded={katexLoaded} />
+                        </div>
+
+                        <div className="space-y-2">
+                          {(quiz.options || []).map((opt, optIdx) => {
+                            const isThisSelected = selected === optIdx;
+                            const isThisCorrect = optIdx === quiz.correctIndex;
+
+                            let optionStyle = isDark
+                              ? 'border-slate-800 bg-slate-950/50 hover:border-indigo-500/60'
+                              : 'border-slate-200 bg-slate-50/70 hover:border-indigo-300';
+
+                            if (isAnswered) {
+                              if (isThisCorrect) {
+                                optionStyle = isDark
+                                  ? 'border-emerald-500 bg-emerald-950/40 text-emerald-200'
+                                  : 'border-emerald-500 bg-emerald-50 text-emerald-900';
+                              } else if (isThisSelected) {
+                                optionStyle = isDark
+                                  ? 'border-rose-500 bg-rose-950/40 text-rose-200'
+                                  : 'border-rose-500 bg-rose-50 text-rose-900';
+                              }
+                            }
+
+                            return (
+                              <button
+                                key={optIdx}
+                                onClick={() => handleSelectQuizOption(qIdx, optIdx)}
+                                className={`w-full text-left p-3.5 rounded-xl border text-sm font-medium flex items-center justify-between gap-2 transition ${optionStyle}`}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <span className="w-6 h-6 rounded-full border border-current/30 text-xs font-bold flex items-center justify-center shrink-0">
+                                    {['A', 'B', 'C', 'D'][optIdx] || optIdx + 1}
+                                  </span>
+                                  <span>
+                                    <MathText text={opt} katexLoaded={katexLoaded} />
+                                  </span>
+                                </div>
+
+                                {isAnswered && isThisCorrect && (
+                                  <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
+                                )}
+                                {isAnswered && isThisSelected && !isThisCorrect && (
+                                  <XCircle className="w-5 h-5 text-rose-500 shrink-0" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {isAnswered && (
+                          <div
+                            className={`mt-4 p-4 rounded-xl border text-xs sm:text-sm leading-relaxed ${
+                              isCorrect
+                                ? isDark
+                                  ? 'bg-emerald-950/25 border-emerald-800/60'
+                                  : 'bg-emerald-50/80 border-emerald-200'
+                                : isDark
+                                  ? 'bg-rose-950/25 border-rose-800/60'
+                                  : 'bg-rose-50/80 border-rose-200'
+                            }`}
+                          >
+                            <div className="font-extrabold mb-1 flex items-center gap-1.5">
+                              {isCorrect ? (
+                                <span className="text-emerald-500">正解！ナイス立式！</span>
+                              ) : (
+                                <span className="text-rose-500">
+                                  惜しい！正解は {['A', 'B', 'C', 'D'][quiz.correctIndex]} です
+                                </span>
+                              )}
+                            </div>
+                            <MathText text={quiz.explanation} katexLoaded={katexLoaded} />
                           </div>
                         )}
                       </div>
                     );
-                  })()}
+                  })}
+                </div>
 
-                  {/* 2. AI作成 4択確認テスト */}
+                {/* 類題生成・レベルアップボタン */}
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    onClick={() => handleGenerateMoreQuizzes(userProfile.difficulty, false)}
+                    disabled={isGeneratingMoreQuizzes}
+                    className={`flex-1 min-w-[200px] py-3 px-4 rounded-xl border font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition ${
+                      isDark
+                        ? 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200'
+                        : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    {isGeneratingMoreQuizzes ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-4 h-4 text-indigo-500" />
+                    )}
+                    <span>同レベルの類題を3問追加</span>
+                  </button>
+
+                  {nextDifficultyInfo && (
+                    <button
+                      onClick={() => handleGenerateMoreQuizzes(nextDifficultyInfo.id, true)}
+                      disabled={isGeneratingMoreQuizzes}
+                      className="flex-1 min-w-[200px] py-3 px-4 rounded-xl bg-gradient-to-r from-orange-500 to-rose-500 hover:from-orange-600 hover:to-rose-600 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm transition"
+                    >
+                      <TrendingUp className="w-4 h-4" />
+                      <span>次のレベル（{nextDifficultyInfo.shortLabel}）に挑戦</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* 30秒理解度セルフチェック */}
+                <div
+                  className={`rounded-2xl p-5 border shadow-sm ${
+                    isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <h3 className="text-sm font-extrabold flex items-center gap-2 mb-3">
+                    <BarChart3 className="w-4 h-4 text-indigo-500" />
+                    30秒理解度セルフチェック
+                  </h3>
                   <div className="space-y-4">
-                    <div className={`p-4 rounded-2xl border shadow-2xs space-y-3 ${
-                      isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200'
-                    }`}>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Lightbulb className="w-5 h-5 text-orange-500" />
-                          <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>AI作成の確認テスト（全{quizzes.length}問）</h3>
-                        </div>
-                        <span className={`text-xs font-bold px-2.5 py-1 rounded-full border ${
-                          isDark
-                            ? (DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo).darkBadgeColor
-                            : (DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo).badgeColor
-                        }`}>
-                          現在：{(DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo).label}
-                        </span>
-                      </div>
-
-                      {/* 難易度変更＆その難易度で即再生成 */}
-                      <div className={`pt-2 border-t space-y-2 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-                        <div className={`flex items-center justify-between text-xs ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>
-                          <span>難易度を選んで作り直す（設定は自動保存）</span>
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                          {Object.values(DIFFICULTY_LEVELS).map((level) => {
-                            const isCurrentProfile = userProfile.difficulty === level.id;
+                    {SURVEY_ITEMS.map((item) => (
+                      <div key={item.id}>
+                        <p className="text-xs font-bold mb-2">{item.question}</p>
+                        <div className="grid grid-cols-3 gap-2">
+                          {item.options.map((opt) => {
+                            const active = surveyAnswers[item.id] === opt.score;
                             return (
                               <button
-                                key={level.id}
-                                type="button"
-                                disabled={isGeneratingMoreQuizzes}
-                                onClick={() => handleRegenerateQuizzes(level.id)}
-                                className={`py-2 px-2.5 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1 disabled:opacity-50 ${
-                                  isCurrentProfile
-                                    ? 'bg-orange-500 text-white border-orange-500 shadow-xs'
+                                key={opt.label}
+                                onClick={() =>
+                                  setSurveyAnswers((prev) => ({ ...prev, [item.id]: opt.score }))
+                                }
+                                className={`py-2 px-2 rounded-xl text-xs font-bold border transition ${
+                                  active
+                                    ? 'border-indigo-600 bg-indigo-600 text-white'
                                     : isDark
-                                      ? 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-orange-50 hover:border-orange-200'
+                                      ? 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300'
                                 }`}
                               >
-                                <RefreshCw className={`w-3 h-3 ${isGeneratingMoreQuizzes && isCurrentProfile ? 'animate-spin' : ''}`} />
-                                <span>{level.label}</span>
+                                {opt.label}
                               </button>
                             );
                           })}
                         </div>
                       </div>
-
-                      {/* 物足りない場合の自動レベルアップ提案バナー */}
-                      {answeredQuizCount === totalQuizzes && totalQuizzes > 0 && accuracyRate >= 80 && nextDifficultyInfo && (
-                        <div className={`border rounded-xl p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 ${
-                          isDark
-                            ? 'bg-amber-950/40 border-amber-800/80'
-                            : 'bg-gradient-to-r from-amber-50 to-orange-50 border-amber-200'
-                        }`}>
-                          <div className="flex items-start gap-2.5">
-                            <TrendingUp className={`w-5 h-5 shrink-0 mt-0.5 ${isDark ? 'text-amber-400' : 'text-orange-600'}`} />
-                            <div>
-                              <p className={`text-xs sm:text-sm font-extrabold ${isDark ? 'text-amber-200' : 'text-amber-950'}`}>
-                                高正答率クリア！この難易度はもう余裕かも？
-                              </p>
-                              <p className={`text-xs mt-0.5 ${isDark ? 'text-amber-400' : 'text-amber-800'}`}>
-                                次の「{nextDifficultyInfo.label}」レベルに引き上げて問題を作り直せます。
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={isGeneratingMoreQuizzes}
-                            onClick={() => handleRegenerateQuizzes(nextDifficultyInfo.id)}
-                            className="bg-orange-600 active:bg-orange-700 text-white text-xs font-bold px-3.5 py-2.5 rounded-xl shadow-2xs flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
-                          >
-                            <Flame className="w-3.5 h-3.5" />
-                            <span>{nextDifficultyInfo.shortLabel}レベルで再挑戦</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {quizzes.map((q, qIdx) => {
-                      const selectedIdx = userAnswers[qIdx];
-                      const isAnswered = selectedIdx !== undefined;
-                      const isCorrect = selectedIdx === q.correctIndex;
-                      const optionLabels = ['A', 'B', 'C', 'D'];
-                      const verifyResult = quizVerifyResults[qIdx];
-                      const isVerifyingThis = verifyingQuizIndex === qIdx;
-
-                      return (
-                        <div key={qIdx} className={`p-4 sm:p-6 rounded-2xl shadow-xs border space-y-3.5 ${
-                          isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-200'
-                        }`}>
-                          <div className="flex items-start justify-between gap-2">
-                            <div className={`text-sm sm:text-base font-bold leading-relaxed ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>
-                              <span className={`inline-block text-xs font-extrabold px-2 py-0.5 rounded-md mr-2 ${
-                                isDark ? 'bg-orange-950/80 text-orange-300 border border-orange-800' : 'bg-orange-100 text-orange-800'
-                              }`}>
-                                Q{qIdx + 1}
-                              </span>
-                              <MathText text={q.question} katexLoaded={katexLoaded} />
-                            </div>
-                            {isAnswered && (
-                              <span className={`shrink-0 text-xs font-bold px-2.5 py-1 rounded-full flex items-center gap-1 ${
-                                isCorrect
-                                  ? isDark ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-emerald-100 text-emerald-700'
-                                  : isDark ? 'bg-rose-950 text-rose-300 border border-rose-800' : 'bg-rose-100 text-rose-700'
-                              }`}>
-                                {isCorrect ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                                {isCorrect ? '正解' : '不正解'}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-2.5">
-                            {q.options.map((opt, oIdx) => {
-                              let btnStyle = isDark
-                                ? 'bg-slate-800/90 active:bg-emerald-950/50 border-slate-700 text-slate-100 hover:bg-slate-800'
-                                : 'bg-gray-50 active:bg-emerald-50 border-gray-200 text-gray-800';
-                              if (isAnswered) {
-                                if (oIdx === q.correctIndex) {
-                                  btnStyle = isDark
-                                    ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200 font-bold ring-1 ring-emerald-500'
-                                    : 'bg-emerald-50 border-emerald-500 text-emerald-900 font-bold ring-1 ring-emerald-500';
-                                } else if (oIdx === selectedIdx) {
-                                  btnStyle = isDark
-                                    ? 'bg-rose-950/70 border-rose-500 text-rose-200'
-                                    : 'bg-rose-50 border-rose-400 text-rose-900';
-                                } else {
-                                  btnStyle = isDark
-                                    ? 'bg-slate-800/40 border-slate-800 text-slate-500 opacity-70'
-                                    : 'bg-gray-50 border-gray-200 text-gray-400 opacity-70';
-                                }
-                              }
-
-                              return (
-                                <button
-                                  type="button"
-                                  key={oIdx}
-                                  onClick={() => handleSelectQuizAnswer(qIdx, oIdx)}
-                                  className={`w-full text-left p-3.5 min-h-[48px] rounded-xl border transition-all flex items-center gap-3 ${btnStyle}`}
-                                >
-                                  <span className={`w-7 h-7 rounded-full border flex items-center justify-center text-xs font-bold shrink-0 ${
-                                    isDark ? 'bg-slate-900 border-slate-600 text-slate-200' : 'bg-white border-gray-300 text-gray-800'
-                                  }`}>
-                                    {optionLabels[oIdx] || oIdx + 1}
-                                  </span>
-                                  <span className="text-sm leading-relaxed">
-                                    <MathText text={opt} katexLoaded={katexLoaded} />
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-
-                          {isAnswered && (
-                            <div className={`mt-2 p-3.5 rounded-xl border text-xs sm:text-sm leading-relaxed ${
-                              isDark ? 'bg-blue-950/40 border-blue-900/70 text-slate-200' : 'bg-blue-50/70 border-blue-100 text-gray-700'
-                            }`}>
-                              <p className={`font-bold mb-1 ${isDark ? 'text-blue-300' : 'text-blue-900'}`}>💡 解説</p>
-                              <MathText text={q.explanation} katexLoaded={katexLoaded} />
-                            </div>
-                          )}
-
-                          {/* AI検算チェックボタン＆検算レポート */}
-                          <div className={`pt-2 border-t flex flex-col gap-2.5 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-gray-400'}`}>
-                                {verifyResult?.isValid === true
-                                  ? '検算官AIによるダブルチェック済み'
-                                  : '答えや式変形に違和感があるときは再検算できます'}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={verifyingQuizIndex !== null}
-                                onClick={() => handleVerifyAndFixQuiz(qIdx)}
-                                className={`shrink-0 text-xs font-bold px-3 py-1.5 rounded-xl border flex items-center gap-1.5 transition-all disabled:opacity-50 ${
-                                  verifyResult?.isValid === true
-                                    ? isDark
-                                      ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
-                                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                    : isDark
-                                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
-                                      : 'bg-gray-50 hover:bg-gray-100 border-gray-200 text-gray-700'
-                                }`}
-                              >
-                                {isVerifyingThis ? (
-                                  <>
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
-                                    <span>検算中...</span>
-                                  </>
-                                ) : verifyResult?.isValid === true ? (
-                                  <>
-                                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                                    <span>AI検算済み（再確認）</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-500" />
-                                    <span>この答えおかしくない？AI再検算</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-
-                            {verifyResult && (
-                              <div className={`p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
-                                verifyResult.isValid === true
-                                  ? isDark
-                                    ? 'bg-emerald-950/40 border-emerald-800/80 text-emerald-200'
-                                    : 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
-                                  : verifyResult.isValid === false
-                                    ? isDark
-                                      ? 'bg-amber-950/40 border-amber-800/80 text-amber-200'
-                                      : 'bg-amber-50 border-amber-200 text-amber-950'
-                                    : isDark
-                                      ? 'bg-rose-950/40 border-rose-800/80 text-rose-200'
-                                      : 'bg-rose-50 border-rose-200 text-rose-900'
-                              }`}>
-                                {verifyResult.isValid === true ? (
-                                  <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                                ) : (
-                                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                                )}
-                                <div className="space-y-1">
-                                  <p className="font-extrabold">
-                                    {verifyResult.isValid === true
-                                      ? 'AI検算結果：立式・計算・正解番号すべて正確です'
-                                      : verifyResult.isValid === false
-                                        ? 'AI検算結果：誤りを検出し、正しい問題・選択肢に自動修正しました！'
-                                        : '検算エラー'}
-                                  </p>
-                                  <div>
-                                    <MathText text={verifyResult.reason} katexLoaded={katexLoaded} />
-                                  </div>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                    ))}
                   </div>
-
-                  {/* 3. 理解度セルフチェックアンケート */}
-                  <div className={`p-4 sm:p-6 rounded-2xl shadow-xs border space-y-4 ${
-                    isDark ? 'bg-slate-900 border-indigo-900/70' : 'bg-white border-indigo-100'
-                  }`}>
-                    <div className="flex items-center gap-2">
-                      <HelpCircle className={`w-5 h-5 shrink-0 ${isDark ? 'text-indigo-400' : 'text-indigo-600'}`} />
-                      <div>
-                        <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-indigo-200' : 'text-indigo-950'}`}>30秒理解度アンケート</h3>
-                        <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>今の正直な感覚をタップすると、理解度スコアに反映されます</p>
-                      </div>
-                    </div>
-
-                    <div className="space-y-3.5">
-                      {SURVEY_ITEMS.map((item) => (
-                        <div key={item.id} className={`p-3.5 rounded-xl border space-y-2.5 ${
-                          isDark ? 'bg-indigo-950/30 border-indigo-900/60' : 'bg-indigo-50/40 border-indigo-100/80'
-                        }`}>
-                          <p className={`text-xs sm:text-sm font-bold ${isDark ? 'text-slate-200' : 'text-gray-800'}`}>{item.question}</p>
-                          <div className="grid grid-cols-3 gap-2">
-                            {item.options.map((opt) => {
-                              const isSelected = surveyAnswers[item.id] === opt.score;
-                              return (
-                                <button
-                                  type="button"
-                                  key={opt.label}
-                                  onClick={() => setSurveyAnswers(prev => ({ ...prev, [item.id]: opt.score }))}
-                                  className={`py-2.5 px-1.5 min-h-[42px] rounded-xl text-xs font-bold border transition-all ${
-                                    isSelected
-                                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                      : isDark
-                                        ? 'bg-slate-800 text-slate-300 border-slate-700 active:bg-indigo-950'
-                                        : 'bg-white text-gray-700 border-gray-200 active:bg-indigo-50'
-                                  }`}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* --- CHAT TAB VIEW (スマホキーボード・片手操作最適化) --- */}
+        {/* ==================== タブ4: 質問チャット ==================== */}
         {activeTab === 'chat' && (
-          <div className="flex-1 flex flex-col h-[calc(100dvh-120px)] md:h-[calc(100vh-53px)] md:p-6">
-            <div className={`flex flex-col flex-1 max-w-4xl w-full mx-auto md:rounded-2xl md:shadow-sm md:border overflow-hidden ${
-              isDark ? 'bg-slate-900 md:border-slate-800' : 'bg-white md:border-gray-200'
-            }`}>
-              
-              {/* Chat Messages */}
-              <div className={`flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-4 ${isDark ? 'bg-slate-950' : 'bg-gray-50'}`}>
-                {chatHistory.length === 0 && (
-                   <div className={`h-full flex flex-col items-center justify-center text-center space-y-3 px-4 ${
-                     isDark ? 'text-slate-500' : 'text-gray-400'
-                   }`}>
-                      <Bot className={`w-12 h-12 ${isDark ? 'text-emerald-700' : 'text-emerald-300'}`} />
-                      <p className="text-sm leading-relaxed">
-                        ノートをスキャンするか、下の質問ボタンからいつでもチューターに話しかけられるよ！
-                      </p>
-                   </div>
-                )}
-                
-                {chatHistory.map((msg, idx) => (
-                  <div key={idx} className={`flex gap-2.5 sm:gap-3.5 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
-                    {/* Avatar */}
-                    <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-                      msg.role === 'user'
-                        ? isDark ? 'bg-blue-950 text-blue-300' : 'bg-blue-100 text-blue-600'
-                        : isDark ? 'bg-emerald-950 text-emerald-300' : 'bg-emerald-100 text-emerald-600'
-                    }`}>
-                      {msg.role === 'user' ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
+          <div
+            className={`rounded-2xl border shadow-sm flex flex-col h-[70vh] min-h-[460px] ${
+              isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+            }`}
+          >
+            {/* チャット履歴 */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {chatHistory.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center px-4">
+                  <Bot className="w-10 h-10 text-indigo-500 mb-2 opacity-80" />
+                  <p className="text-sm font-bold mb-1">物理わかるくんに何でも質問しよう！</p>
+                  <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    「なぜここでエネルギー保存則が使えるの？」「符号がマイナスになる理由は？」など気軽に聞いてね。
+                  </p>
+                </div>
+              ) : (
+                chatHistory.map((msg, idx) => {
+                  const isUser = msg.role === 'user';
+                  return (
+                    <div
+                      key={idx}
+                      className={`flex items-start gap-2.5 ${isUser ? 'flex-row-reverse' : ''}`}
+                    >
+                      <div
+                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                          isUser
+                            ? 'bg-indigo-600 text-white'
+                            : isDark
+                              ? 'bg-slate-800 text-indigo-400'
+                              : 'bg-indigo-100 text-indigo-600'
+                        }`}
+                      >
+                        {isUser ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
+                      </div>
+                      <div
+                        className={`max-w-[82%] rounded-2xl px-4 py-3 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${
+                          isUser
+                            ? 'bg-indigo-600 text-white'
+                            : isDark
+                              ? 'bg-slate-800 text-slate-100'
+                              : 'bg-slate-100 text-slate-900'
+                        }`}
+                      >
+                        <MathText text={msg.text} katexLoaded={katexLoaded} />
+                      </div>
                     </div>
-                    
-                    {/* Bubble */}
-                    <div className={`max-w-[82%] sm:max-w-[75%] px-3.5 py-2.5 sm:p-4 rounded-2xl text-sm sm:text-base shadow-2xs whitespace-pre-wrap leading-relaxed ${
-                      msg.role === 'user' 
-                        ? 'bg-blue-600 text-white rounded-tr-xs' 
-                        : isDark
-                          ? 'bg-slate-900 border border-slate-800 text-slate-100 rounded-tl-xs'
-                          : 'bg-white border border-gray-100 text-gray-800 rounded-tl-xs'
-                    }`}>
-                      <MathText text={msg.text} katexLoaded={katexLoaded} />
-                    </div>
-                  </div>
-                ))}
-                
-                {isChatting && (
-                  <div className="flex gap-2.5 flex-row">
-                    <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-                      isDark ? 'bg-emerald-950 text-emerald-300' : 'bg-emerald-100 text-emerald-600'
-                    }`}>
-                      <Bot className="w-4 h-4" />
-                    </div>
-                    <div className={`border rounded-2xl rounded-tl-xs px-3.5 py-2.5 flex items-center gap-2 text-xs shadow-2xs ${
-                      isDark ? 'bg-slate-900 border-slate-800 text-slate-400' : 'bg-white border-gray-100 text-gray-500'
-                    }`}>
-                      <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
-                      <span>チューターが考え中...</span>
-                    </div>
-                  </div>
-                )}
-                <div ref={chatEndRef} />
-              </div>
+                  );
+                })
+              )}
+              {isChatting && (
+                <div className="flex items-center gap-2 text-xs text-indigo-500 font-bold">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>物理わかるくんが考え中...</span>
+                </div>
+              )}
+              <div ref={chatEndRef} />
+            </div>
 
-              {/* スマホで文字を打たずに聞けるワンタップ質問チップ */}
-              <div className={`px-3 pt-2 pb-1 border-t flex gap-2 overflow-x-auto no-scrollbar ${
-                isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-100'
-              }`}>
-                {QUICK_PROMPTS.map((qText) => (
+            {/* クイック質問＆物理記号バー */}
+            <div className={`px-3 pt-2 pb-3 border-t ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-2 no-scrollbar">
+                {[
+                  'この式の変形をもう少し詳しく教えて',
+                  '正の向きの決め方のコツは？',
+                  'よく出るひっかけポイントは？'
+                ].map((q) => (
                   <button
-                    key={qText}
-                    type="button"
+                    key={q}
+                    onClick={() => handleSendMessage(q)}
                     disabled={isChatting}
-                    onClick={() => handleSendMessage(null, qText)}
-                    className={`shrink-0 text-xs font-medium border px-3 py-1.5 rounded-full transition-colors disabled:opacity-50 ${
+                    className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold border transition ${
                       isDark
-                        ? 'bg-emerald-950/60 text-emerald-300 active:bg-emerald-900/70 border-emerald-800'
-                        : 'bg-emerald-50 text-emerald-800 active:bg-emerald-100 border-emerald-200'
+                        ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300'
+                        : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600'
                     }`}
                   >
-                    {qText}
+                    {q}
                   </button>
                 ))}
               </div>
 
-              {/* 物理記号・ギリシャ文字クイック入力バー */}
-              <div className={`px-3 py-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar ${
-                isDark ? 'bg-slate-900' : 'bg-white'
-              }`}>
-                <span className={`text-[10px] font-bold shrink-0 ${isDark ? 'text-slate-500' : 'text-gray-400'}`}>物理記号:</span>
-                {PHYSICS_SYMBOLS.map((sym) => (
+              <div className="flex items-center gap-1 overflow-x-auto pb-2">
+                {physicsSymbols.map((sym) => (
                   <button
-                    key={sym}
+                    key={sym.label}
                     type="button"
-                    disabled={isChatting}
-                    onClick={() => handleInsertPhysicsSymbol(sym)}
-                    className={`shrink-0 min-w-[28px] h-7 px-2 rounded-lg text-xs font-bold border transition-colors disabled:opacity-50 ${
+                    onClick={() => setCurrentMessage((prev) => `${prev}$${sym.insert}$`)}
+                    className={`shrink-0 px-2 py-0.5 rounded text-xs font-mono border ${
                       isDark
-                        ? 'bg-slate-800 text-slate-200 border-slate-700 active:bg-slate-700'
-                        : 'bg-gray-100 text-gray-700 border-gray-200 active:bg-gray-200'
+                        ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    {sym}
+                    {sym.label}
                   </button>
                 ))}
               </div>
 
-              {/* Chat Input */}
-              <form onSubmit={(e) => handleSendMessage(e)} className={`p-2.5 sm:p-3.5 flex gap-2 items-end ${
-                isDark ? 'bg-slate-900' : 'bg-white'
-              }`}>
-                <textarea
-                  rows={1}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSendMessage();
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
                   value={currentMessage}
                   onChange={(e) => setCurrentMessage(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      handleSendMessage(e);
-                    }
-                  }}
-                  placeholder="物理の現象や式の意味を何でも聞いてね！"
-                  className={`flex-1 resize-none border rounded-2xl px-3.5 py-2.5 text-sm leading-snug max-h-28 focus:outline-none focus:border-emerald-500 ${
+                  placeholder="物理の質問を入力（例: なぜ垂直抗力は仕事しないの？）"
+                  className={`flex-1 px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
                     isDark
-                      ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-400'
-                      : 'bg-white border-gray-300 text-gray-900'
+                      ? 'bg-slate-950 border-slate-700 text-white placeholder-slate-500'
+                      : 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400'
                   }`}
-                  disabled={isChatting}
                 />
                 <button
                   type="submit"
                   disabled={!currentMessage.trim() || isChatting}
-                  className={`bg-emerald-600 active:bg-emerald-700 text-white w-11 h-11 rounded-2xl flex items-center justify-center transition-colors shadow-xs shrink-0 ${
-                    isDark ? 'disabled:bg-slate-800 disabled:text-slate-600' : 'disabled:bg-gray-300'
-                  }`}
-                  title="送信"
+                  className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white transition"
                 >
                   <Send className="w-5 h-5" />
                 </button>
@@ -3033,335 +2477,286 @@ ${optionsText}
         )}
       </main>
 
-      {/* ================= MOBILE BOTTOM NAVIGATION BAR (< md) ================= */}
-      <nav className={`md:hidden fixed bottom-0 inset-x-0 z-30 backdrop-blur-md border-t grid grid-cols-4 h-16 px-1 transition-colors ${
-        isDark
-          ? 'bg-slate-900/95 border-slate-800 shadow-[0_-2px_10px_rgba(0,0,0,0.3)]'
-          : 'bg-white/95 border-gray-200 shadow-[0_-2px_10px_rgba(0,0,0,0.04)]'
-      }`}>
-        <button
-          type="button"
-          onClick={() => setActiveTab('scan')}
-          className={`flex flex-col items-center justify-center gap-0.5 transition-colors ${
-            activeTab === 'scan'
-              ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
-              : isDark ? 'text-slate-400' : 'text-gray-500'
-          }`}
-        >
-          <Camera className={`w-5 h-5 ${activeTab === 'scan' ? 'stroke-[2.5]' : ''}`} />
-          <span className="text-[11px]">ノート撮影</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('analysis')}
-          className={`relative flex flex-col items-center justify-center gap-0.5 transition-colors ${
-            activeTab === 'analysis'
-              ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
-              : isDark ? 'text-slate-400' : 'text-gray-500'
-          }`}
-        >
-          <BookOpen className={`w-5 h-5 ${activeTab === 'analysis' ? 'stroke-[2.5]' : ''}`} />
-          <span className="text-[11px]">まとめ解説</span>
-          {analysisResult && activeTab !== 'analysis' && (
-            <span className="absolute top-2 right-5 w-2 h-2 bg-emerald-500 rounded-full" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('quiz')}
-          className={`relative flex flex-col items-center justify-center gap-0.5 transition-colors ${
-            activeTab === 'quiz'
-              ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
-              : isDark ? 'text-slate-400' : 'text-gray-500'
-          }`}
-        >
-          <BarChart3 className={`w-5 h-5 ${activeTab === 'quiz' ? 'stroke-[2.5]' : ''}`} />
-          <span className="text-[11px]">理解度診断</span>
-          {analysisResult && quizzes.length > 0 && (
-            <span className={`absolute top-1.5 right-2.5 px-1.5 py-0.2 text-[10px] font-extrabold rounded-full ${
-              isDark ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-emerald-100 text-emerald-800'
-            }`}>
-              {hasQuizProgress ? `${masteryScore}点` : `${quizzes.length}問`}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('chat')}
-          className={`flex flex-col items-center justify-center gap-0.5 transition-colors ${
-            activeTab === 'chat'
-              ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
-              : isDark ? 'text-slate-400' : 'text-gray-500'
-          }`}
-        >
-          <MessageCircle className={`w-5 h-5 ${activeTab === 'chat' ? 'stroke-[2.5]' : ''}`} />
-          <span className="text-[11px]">質問チャット</span>
-        </button>
-      </nav>
-
-      {/* --- Modal 0: スマホ用 API設定モーダル --- */}
+      {/* ==================== 設定モーダル ==================== */}
       {isSettingsOpen && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className={`rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border max-h-[85dvh] overflow-y-auto space-y-4 ${
-            isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-100'
-          }`}>
-            <div className={`flex items-center justify-between border-b pb-3 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-              <div className="flex items-center gap-2">
-                <Settings className={`w-5 h-5 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-                <h3 className={`text-base font-bold ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>Gemini API・学習設定</h3>
-              </div>
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className={`w-full max-w-md rounded-2xl p-5 border shadow-xl max-h-[90vh] overflow-y-auto ${
+              isDark ? 'bg-slate-900 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-extrabold flex items-center gap-2">
+                <Settings className="w-4 h-4 text-indigo-500" />
+                学習・アプリ設定
+              </h3>
               <button
-                type="button"
                 onClick={() => setIsSettingsOpen(false)}
-                className={`p-1.5 rounded-lg ${isDark ? 'text-slate-400 hover:text-slate-200' : 'text-gray-400 hover:text-gray-600'}`}
+                className="p-1 rounded-lg hover:bg-slate-500/15"
               >
-                ✕
+                <XCircle className="w-5 h-5" />
               </button>
             </div>
-            {renderApiSettingsContent()}
-            <button
-              type="button"
-              onClick={() => setIsSettingsOpen(false)}
-              className="w-full bg-emerald-600 active:bg-emerald-700 text-white font-bold py-3 rounded-xl text-sm shadow-xs"
-            >
-              設定を完了する
-            </button>
-          </div>
-        </div>
-      )}
 
-      {/* --- Modal 1: 問題共有モーダル --- */}
-      {isShareModalOpen && analysisResult && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className={`rounded-t-3xl sm:rounded-2xl max-w-xl w-full p-5 sm:p-6 shadow-2xl border max-h-[90dvh] overflow-y-auto space-y-5 ${
-            isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-100'
-          }`}>
-            <div className={`flex items-center justify-between border-b pb-3 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-              <div className="flex items-center gap-2">
-                <Share2 className={`w-5 h-5 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
-                <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>AI作成問題を友達に共有</h3>
+            <div className="space-y-4">
+              {/* 難易度レベル選択 */}
+              <div>
+                <label className="block text-xs font-extrabold mb-2">希望の出題難易度</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {Object.values(DIFFICULTY_LEVELS).map((lvl) => {
+                    const active = userProfile.difficulty === lvl.id;
+                    return (
+                      <button
+                        key={lvl.id}
+                        onClick={() => setUserProfile((prev) => ({ ...prev, difficulty: lvl.id }))}
+                        className={`p-2.5 rounded-xl border text-left transition ${
+                          active
+                            ? 'border-indigo-600 bg-indigo-600/10 ring-1 ring-indigo-600'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/50'
+                              : 'border-slate-200 bg-slate-50'
+                        }`}
+                      >
+                        <div className="text-xs font-extrabold">{lvl.label}</div>
+                        <div className={`text-[10px] mt-0.5 line-clamp-2 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          {lvl.description}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              {/* 学習目標 */}
+              <div>
+                <label className="block text-xs font-extrabold mb-1.5">学習目標（任意）</label>
+                <input
+                  type="text"
+                  value={userProfile.studyGoal}
+                  onChange={(e) => setUserProfile((prev) => ({ ...prev, studyGoal: e.target.value }))}
+                  placeholder="例: 次の定期考査で80点以上、共通テスト物理対策"
+                  className={`w-full px-3 py-2 rounded-xl border text-xs ${
+                    isDark ? 'bg-slate-950 border-slate-700' : 'bg-slate-50 border-slate-300'
+                  }`}
+                />
+              </div>
+
+              {/* 外観テーマ */}
+              <div>
+                <label className="block text-xs font-extrabold mb-1.5">外観テーマ</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { id: 'light', label: 'ライト', icon: Sun },
+                    { id: 'dark', label: 'ダーク', icon: Moon },
+                    { id: 'system', label: '自動', icon: Monitor }
+                  ].map((t) => {
+                    const Icon = t.icon;
+                    const active = themeMode === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        onClick={() => setThemeMode(t.id)}
+                        className={`py-2 px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 ${
+                          active
+                            ? 'border-indigo-600 bg-indigo-600 text-white'
+                            : isDark
+                              ? 'border-slate-800 bg-slate-950/50 text-slate-300'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 使用AIモデル */}
+              <div>
+                <label className="block text-xs font-extrabold mb-1.5">AIモデル選択</label>
+                <select
+                  value={geminiModel}
+                  onChange={(e) => setGeminiModel(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-xl border text-xs font-bold ${
+                    isDark ? 'bg-slate-950 border-slate-700' : 'bg-slate-50 border-slate-300'
+                  }`}
+                >
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高速・軽量）</option>
+                  <option value="gemini-3-flash-preview">gemini-3-flash-preview（高精度バランス）</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash（最新世代）</option>
+                </select>
+              </div>
+
+              {/* APIキー設定（空欄時は裏側サーバーAPI自動利用） */}
+              <div className={`p-3.5 rounded-xl border ${isDark ? 'bg-slate-950/60 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-extrabold flex items-center gap-1.5">
+                    <Key className="w-3.5 h-3.5 text-indigo-500" />
+                    カスタムGemini APIキー（通常は空欄でOK）
+                  </label>
+                </div>
+                <p className={`text-[11px] mb-2 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                  空欄のままにすると、裏側のサーバーAPI経由でキー入力なしに自動動作します。自分のAPIキーを使いたい場合のみ入力してください。
+                </p>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="未入力（裏側サーバーAPI自動連携中）"
+                  className={`w-full px-3 py-2 rounded-lg border text-xs ${
+                    isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-300'
+                  }`}
+                />
+                {apiKey.trim() && (
+                  <button
+                    onClick={handleCopyAutoKeyLink}
+                    className="mt-2 w-full py-1.5 px-3 rounded-lg bg-indigo-500/15 text-indigo-500 text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {copiedKeyLink ? '自動登録リンクをコピーしました！' : 'スマホ用「APIキー自動登録リンク」をコピー'}
+                  </button>
+                )}
+              </div>
+
               <button
-                type="button"
-                onClick={() => setIsShareModalOpen(false)}
-                className={`p-1.5 rounded-lg ${isDark ? 'text-slate-400 hover:text-slate-200' : 'text-gray-400 hover:text-gray-600'}`}
+                onClick={() => setIsSettingsOpen(false)}
+                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm"
               >
-                ✕
+                完了
               </button>
-            </div>
-
-            {/* SNS・スクショ共有用プレビューカード */}
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className={`text-xs font-bold ${isDark ? 'text-slate-400' : 'text-gray-500'}`}>シェアカードプレビュー</span>
-                <div className={`flex gap-1 p-1 rounded-lg ${isDark ? 'bg-slate-800' : 'bg-gray-100'}`}>
-                  <button
-                    type="button"
-                    onClick={() => setSharePreviewMode('question')}
-                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors ${
-                      sharePreviewMode === 'question'
-                        ? isDark ? 'bg-slate-700 text-emerald-300 shadow-xs' : 'bg-white text-emerald-700 shadow-xs'
-                        : isDark ? 'text-slate-400' : 'text-gray-500'
-                    }`}
-                  >
-                    問題カード
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSharePreviewMode('result')}
-                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors ${
-                      sharePreviewMode === 'result'
-                        ? isDark ? 'bg-slate-700 text-emerald-300 shadow-xs' : 'bg-white text-emerald-700 shadow-xs'
-                        : isDark ? 'text-slate-400' : 'text-gray-500'
-                    }`}
-                  >
-                    理解度スコアカード
-                  </button>
-                </div>
-              </div>
-
-              {sharePreviewMode === 'question' ? (
-                <div className="bg-gradient-to-br from-emerald-600 to-teal-700 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-3">
-                  <div className="flex items-center justify-between text-xs text-emerald-100">
-                    <span className="font-bold tracking-wider">物理わかるくん 共有ドリル</span>
-                    <span className="bg-white/20 px-2 py-0.5 rounded-full font-bold">
-                      {(DIFFICULTY_LEVELS[analysisResult.difficulty] || currentDifficultyInfo).label}・全{quizzes.length}問
-                    </span>
-                  </div>
-                  <h4 className="text-base sm:text-lg font-extrabold leading-snug">{analysisResult.title}</h4>
-                  <div className="bg-white/15 backdrop-blur-xs rounded-xl p-3.5 text-sm space-y-2">
-                    <p className="font-bold text-emerald-100 text-xs">代表問題（Q1）</p>
-                    <div className="leading-relaxed">
-                      <MathText text={quizzes[0]?.question || ''} katexLoaded={katexLoaded} />
-                    </div>
-                  </div>
-                  <p className="text-xs text-emerald-100 text-right">
-                    {hasQuizProgress ? `挑戦者の理解度スコア: ${masteryScore}点` : 'キミもこの問題に挑戦しよう！'}
-                  </p>
-                </div>
-              ) : (
-                <div className="bg-gradient-to-br from-indigo-600 to-blue-700 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-3">
-                  <div className="flex items-center justify-between text-xs text-indigo-100">
-                    <span className="font-bold tracking-wider">学習理解度レポート</span>
-                    <span>ランク {getMasteryInfo(masteryScore).rank}</span>
-                  </div>
-                  <h4 className="text-base sm:text-lg font-extrabold">{analysisResult.title}</h4>
-                  <div className="flex items-center gap-4 bg-white/15 rounded-xl p-3.5">
-                    <div className="text-3xl font-extrabold">{masteryScore}<span className="text-sm font-normal">点</span></div>
-                    <div className="text-xs space-y-1 text-indigo-100">
-                      <p>・確認テスト正答率: {accuracyRate}%（{correctQuizCount}/{totalQuizzes}問）</p>
-                      <p>・自己理解度アンケート: {surveyRate}%</p>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 2種類の共有コピーアクション */}
-            <div className="space-y-3 pt-1">
-              {generatedShareUrl && (
-                <div className={`px-3 py-2 rounded-xl border text-[11px] font-mono truncate ${
-                  isDark ? 'bg-slate-950 border-slate-800 text-slate-400' : 'bg-gray-50 border-gray-200 text-gray-500'
-                }`}>
-                  {generatedShareUrl}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => handleCopyShare('url')}
-                  className={`p-4 rounded-xl border-2 text-left transition-all space-y-1 ${
-                    isDark
-                      ? 'border-indigo-800 bg-indigo-950/40 active:bg-indigo-950/70'
-                      : 'border-indigo-200 bg-indigo-50/60 active:bg-indigo-100'
-                  }`}
-                >
-                  <div className={`flex items-center justify-between font-bold text-sm ${isDark ? 'text-indigo-200' : 'text-indigo-900'}`}>
-                    <span className="flex items-center gap-1.5">
-                      <Link2 className="w-4 h-4 text-indigo-500" />
-                      短縮共有リンクをコピー
-                    </span>
-                    {copiedType === 'url' ? <Check className="w-4 h-4 text-indigo-400" /> : <Copy className="w-4 h-4 text-indigo-400" />}
-                  </div>
-                  <p className={`text-xs ${isDark ? 'text-indigo-400' : 'text-indigo-700'}`}>
-                    {copiedType === 'url' ? '短縮リンクをコピーしました！' : '相手がタップするだけで直接テストが開く短縮URL'}
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleCopyShare('text')}
-                  className={`p-4 rounded-xl border-2 text-left transition-all space-y-1 ${
-                    isDark
-                      ? 'border-emerald-800 bg-emerald-950/40 active:bg-emerald-950/70'
-                      : 'border-emerald-200 bg-emerald-50/60 active:bg-emerald-100'
-                  }`}
-                >
-                  <div className={`flex items-center justify-between font-bold text-sm ${isDark ? 'text-emerald-200' : 'text-emerald-900'}`}>
-                    <span>LINE・チャット用にコピー</span>
-                    {copiedType === 'text' ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4 text-emerald-500" />}
-                  </div>
-                  <p className={`text-xs ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                    {copiedType === 'text' ? 'コピーしました！そのまま貼り付けて送れます' : '問題文・短縮リンク・解答テキストをまとめてコピー'}
-                  </p>
-                </button>
-              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* --- Modal 2: 共有問題インポートモーダル --- */}
-      {isImportModalOpen && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <form onSubmit={handleImportSharedQuiz} className={`rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl border space-y-4 ${
-            isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-gray-100'
-          }`}>
-            <div className={`flex items-center justify-between border-b pb-3 ${isDark ? 'border-slate-800' : 'border-gray-100'}`}>
-              <div className="flex items-center gap-2">
-                <Download className={`w-5 h-5 ${isDark ? 'text-indigo-400' : 'text-indigo-600'}`} />
-                <h3 className={`text-base sm:text-lg font-bold ${isDark ? 'text-slate-100' : 'text-gray-900'}`}>共有された問題に挑戦する</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsImportModalOpen(false)}
-                className={`p-1.5 rounded-lg ${isDark ? 'text-slate-400 hover:text-slate-200' : 'text-gray-400 hover:text-gray-600'}`}
-              >
-                ✕
+      {/* ==================== 共有モーダル ==================== */}
+      {isShareModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className={`w-full max-w-md rounded-2xl p-5 border shadow-xl ${
+              isDark ? 'bg-slate-900 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-extrabold flex items-center gap-2">
+                <Share2 className="w-4 h-4 text-indigo-500" />
+                問題セット・結果を共有
+              </h3>
+              <button onClick={() => setIsShareModalOpen(false)} className="p-1 rounded-lg hover:bg-slate-500/15">
+                <XCircle className="w-5 h-5" />
               </button>
             </div>
 
-            <p className={`text-xs leading-relaxed ${isDark ? 'text-slate-300' : 'text-gray-600'}`}>
-              友達から送られてきた<strong>共有リンク（URL）</strong>または<strong>共有コード</strong>を貼り付けると、同じ確認テストを解いて理解度スコアを比べることができます（通常はリンクをタップするだけで自動で開きます）。
+            <div className="grid grid-cols-2 gap-2 mb-3">
+              <button
+                onClick={() => handleOpenShareModal('question')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold border ${
+                  sharePreviewMode === 'question'
+                    ? 'border-indigo-600 bg-indigo-600 text-white'
+                    : isDark
+                      ? 'border-slate-800 bg-slate-950 text-slate-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                }`}
+              >
+                問題だけ送る
+              </button>
+              <button
+                onClick={() => handleOpenShareModal('result')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold border ${
+                  sharePreviewMode === 'result'
+                    ? 'border-indigo-600 bg-indigo-600 text-white'
+                    : isDark
+                      ? 'border-slate-800 bg-slate-950 text-slate-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                }`}
+              >
+                理解度スコア付きで送る
+              </button>
+            </div>
+
+            <p className={`text-xs mb-2 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+              下のリンクをLINE等で送ると、相手がタップするだけで同じ物理クイズに挑戦できます。
             </p>
+
+            <div
+              className={`p-2.5 rounded-xl border text-xs break-all max-h-24 overflow-y-auto mb-3 font-mono ${
+                isDark ? 'bg-slate-950 border-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+            >
+              {generatedShareUrl}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => copyToClipboard(generatedShareUrl, 'url')}
+                className="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                {copiedType === 'url' ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedType === 'url' ? 'コピー完了！' : '共有URLをコピー'}</span>
+              </button>
+              <button
+                onClick={() =>
+                  copyToClipboard(
+                    `【物理わかるくん】「${analysisResult?.title}」の演習問題に挑戦しよう！${
+                      sharePreviewMode === 'result' ? `（私の理解度スコア: ${masteryScore}点）` : ''
+                    }\n${generatedShareUrl}`,
+                    'text'
+                  )
+                }
+                className={`py-2.5 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 ${
+                  isDark ? 'border-slate-700 bg-slate-800 text-slate-200' : 'border-slate-300 bg-white text-slate-700'
+                }`}
+              >
+                {copiedType === 'text' ? <Check className="w-4 h-4 text-emerald-500" /> : <Share2 className="w-4 h-4 text-indigo-500" />}
+                <span>{copiedType === 'text' ? 'コピー完了！' : 'メッセージ付きコピー'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 問題インポートモーダル ==================== */}
+      {isImportModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className={`w-full max-w-md rounded-2xl p-5 border shadow-xl ${
+              isDark ? 'bg-slate-900 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-extrabold flex items-center gap-2">
+                <Download className="w-4 h-4 text-indigo-500" />
+                共有リンク・コードから問題を読み込む
+              </h3>
+              <button onClick={() => setIsImportModalOpen(false)} className="p-1 rounded-lg hover:bg-slate-500/15">
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
 
             <textarea
               rows={3}
               value={importCodeInput}
               onChange={(e) => setImportCodeInput(e.target.value)}
-              placeholder="ここに共有リンク（https://...?q=...）または共有コードを貼り付け"
-              className={`w-full p-3 text-xs font-mono border rounded-xl focus:outline-none focus:border-indigo-500 ${
-                isDark
-                  ? 'bg-slate-800 border-slate-700 text-slate-100 placeholder-slate-500'
-                  : 'bg-white border-gray-300 text-gray-900'
+              placeholder="友達から送られた共有URL（https://.../?q=...）またはコードを貼り付けてください"
+              className={`w-full p-3 rounded-xl border text-xs mb-2 ${
+                isDark ? 'bg-slate-950 border-slate-700 text-white' : 'bg-slate-50 border-slate-300 text-slate-900'
               }`}
             />
 
             {importError && (
-              <p className="text-xs text-rose-500 font-bold">{importError}</p>
+              <p className="text-xs text-rose-500 font-bold mb-2">{importError}</p>
             )}
 
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setIsImportModalOpen(false)}
-                className={`px-4 py-2.5 text-sm font-medium rounded-xl ${
-                  isDark ? 'text-slate-300 hover:bg-slate-800' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-              >
-                キャンセル
-              </button>
-              <button
-                type="submit"
-                disabled={!importCodeInput.trim()}
-                className="px-5 py-2.5 text-sm font-bold bg-indigo-600 active:bg-indigo-700 text-white rounded-xl disabled:opacity-50"
-              >
-                問題を読み込んで開始
-              </button>
-            </div>
-          </form>
+            <button
+              onClick={handleImportShare}
+              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold"
+            >
+              問題を読み込んでスタート
+            </button>
+          </div>
         </div>
       )}
-      
-      {/* 
-        Tailwind custom animation classes & Corporate Logo font stack injected via style tag 
-      */}
-      <style dangerouslySetInnerHTML={{__html: `
-        body, button, input, textarea, select, .font-sans {
-          font-family: 'Corporate Logo ver3', 'Corporate Logo ver2', 'Corporate Logo', 'コーポレート・ロゴ ver3', 'コーポレート・ロゴ ver2', 'コーポレート・ロゴ', 'M PLUS 1p', 'Zen Kaku Gothic New', sans-serif !important;
-        }
-        h1, h2, h3 {
-          letter-spacing: 0.02em;
-        }
-        @keyframes fadeIn {
-          from { opacity: 0; transform: translateY(8px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .animate-fade-in {
-          animation: fadeIn 0.35s ease-out forwards;
-        }
-        .no-scrollbar::-webkit-scrollbar {
-          display: none;
-        }
-        .no-scrollbar {
-          -ms-overflow-style: none;
-          scrollbar-width: none;
-        }
-      `}} />
     </div>
   );
 }
